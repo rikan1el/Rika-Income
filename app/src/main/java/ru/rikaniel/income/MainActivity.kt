@@ -220,7 +220,7 @@ fun RikaApp(dao: IncomeDao, appContext: android.content.Context) {
         var name by remember { mutableStateOf("") }
         AlertDialog(onDismissRequest = { showCategory = false }, containerColor = Card,
             title = { Text("Новая категория", color = MainText) },
-            text = { OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text("Название") }, singleLine = true) },
+            text = { OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text("Название") }, singleLine = true, colors = rikaFieldColors()) },
             confirmButton = { TextButton(onClick = { if (name.isNotBlank()) scope.launch { dao.addCategory(CategoryEntity(name = name.trim())) }; showCategory = false }) { Text("Добавить", color = Accent) } },
             dismissButton = { TextButton(onClick = { showCategory = false }) { Text("Отмена", color = Muted) } })
     }
@@ -355,11 +355,11 @@ private fun IncomeDialog(
         title = { Text(if (existing == null) "Новый доход" else "Изменить доход", color = MainText) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                OutlinedTextField(value = amount, onValueChange = { amount = it.filter(Char::isDigit) }, label = { Text("Сумма, ₽") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), singleLine = true)
+                OutlinedTextField(value = amount, onValueChange = { amount = it.filter(Char::isDigit) }, label = { Text("Сумма, ₽") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), singleLine = true, colors = rikaFieldColors())
                 Text("Категория", color = Muted, fontSize = 12.sp)
                 var expanded by remember { mutableStateOf(false) }
                 Box {
-                    OutlinedButton(onClick = { expanded = true }) { Text(selectedName, color = MainText); Icon(Icons.Default.ArrowDropDown, null) }
+                    OutlinedButton(onClick = { expanded = true }, colors = ButtonDefaults.outlinedButtonColors(contentColor = Accent)) { Text(selectedName, color = MainText); Icon(Icons.Default.ArrowDropDown, null, tint = Accent) }
                     DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
                         categories.forEach { c -> DropdownMenuItem(text = { Text(c.name) }, onClick = { categoryId = c.id; expanded = false }) }
                     }
@@ -369,8 +369,8 @@ private fun IncomeDialog(
                     DatePickerDialog(context, { _, y, m, day ->
                         date = LocalDate.of(y, m + 1, day).atStartOfDay(ZoneId.systemDefault()).toInstant().toEpochMilli()
                     }, d.year, d.monthValue - 1, d.dayOfMonth).show()
-                }) { Icon(Icons.Default.CalendarMonth, null); Spacer(Modifier.width(8.dp)); Text(Instant.ofEpochMilli(date).atZone(ZoneId.systemDefault()).format(DateTimeFormatter.ofPattern("dd.MM.yyyy"))) }
-                OutlinedTextField(value = note, onValueChange = { note = it }, label = { Text("Комментарий (необязательно)") })
+                }) { Icon(Icons.Default.CalendarMonth, null, tint = Accent); Spacer(Modifier.width(8.dp)); Text(Instant.ofEpochMilli(date).atZone(ZoneId.systemDefault()).format(DateTimeFormatter.ofPattern("dd.MM.yyyy")), color = Accent) }
+                OutlinedTextField(value = note, onValueChange = { note = it }, label = { Text("Комментарий (необязательно)") }, colors = rikaFieldColors())
             }
         },
         confirmButton = {
@@ -390,7 +390,7 @@ private fun HistoryScreen(income: List<IncomeEntity>, modifier: Modifier = Modif
     val filtered = income.filter { (query.isBlank() || it.categoryName.contains(query, true) || it.note.contains(query, true)) && (filter == "Все" || it.categoryName == filter) }
     LazyColumn(modifier.fillMaxSize().padding(horizontal = 18.dp), contentPadding = PaddingValues(top = 22.dp, bottom = 90.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         item { PageTitle("История", "ВСЕ ПОСТУПЛЕНИЯ") }
-        item { OutlinedTextField(query, { query = it }, modifier = Modifier.fillMaxWidth(), placeholder = { Text("Поиск по категории или комментарию") }, leadingIcon = { Icon(Icons.Default.Search, null) }, singleLine = true) }
+        item { OutlinedTextField(query, { query = it }, modifier = Modifier.fillMaxWidth(), placeholder = { Text("Поиск по категории или комментарию") }, leadingIcon = { Icon(Icons.Default.Search, null, tint = Muted) }, singleLine = true, colors = rikaFieldColors()) }
         items(filtered, key = { it.id }) { item ->
             Panel {
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
