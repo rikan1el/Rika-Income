@@ -455,7 +455,11 @@ private fun StatsScreen(income: List<IncomeEntity>, modifier: Modifier = Modifie
     val total = income.sumOf { it.amount }
     val allMonths = income.groupBy { YearMonth.from(Instant.ofEpochMilli(it.receivedAt).atZone(zone)) }
         .mapValues { it.value.sumOf(IncomeEntity::amount) }
-    val byMonth = allMonths.toList().sortedBy { it.first }.takeLast(6)
+    val currentMonth = YearMonth.now(zone)
+    val byMonth = (5 downTo 0).map { offset ->
+        val month = currentMonth.minusMonths(offset.toLong())
+        month to (allMonths[month] ?: 0L)
+    }
     val bestMonth = allMonths.maxByOrNull { it.value }
     val dailyTotals = income.groupBy { Instant.ofEpochMilli(it.receivedAt).atZone(zone).toLocalDate() }
         .mapValues { it.value.sumOf(IncomeEntity::amount) }
