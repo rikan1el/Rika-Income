@@ -124,62 +124,54 @@ fun RikaApp(dao: IncomeDao, appContext: android.content.Context) {
     val preferences = remember { appContext.getSharedPreferences("rika_income_prefs", android.content.Context.MODE_PRIVATE) }
     var monthlyGoal by remember { mutableLongStateOf(preferences.getLong("monthly_goal", 0L)) }
 
-    val exportBackup = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
-        if (uri != null) runCatching {
-            val root = JSONObject()
-            root.put("format", "rika-income-backup")
-            root.put("version", 1)
-            root.put("monthlyGoal", monthlyGoal)
-            val categoryArray = JSONArray()
-            categories.forEach { c -> categoryArray.put(JSONObject().put("id", c.id).put("name", c.name)) }
-            val incomeArray = JSONArray()
-            income.forEach { item ->
-                incomeArray.put(JSONObject().put("id", item.id).put("amount", item.amount)
-                    .put("categoryId", item.categoryId ?: JSONObject.NULL).put("categoryName", item.categoryName)
-                    .put("receivedAt", item.receivedAt).put("note", item.note))
-            }
-            root.put("categories", categoryArray)
-            root.put("income", incomeArray)
-            appContext.contentResolver.openOutputStream(uri)?.bufferedWriter()?.use { it.write(root.toString(2)) }
+    var snackbarMessage by remember { mutableStateOf<String?>(null) }
+    val snackbarHostState = remember { SnackbarHostState() }
+    var pendingImport by remember { mutableStateOf<BackupData?>(null) }
+
+    LaunchedEffect(snackbarMessage) {
+        snackbarMessage?.let {
+            snackbarHostState.showSnackbar(it)
+            snackbarMessage = null
         }
     }
-    val importBackup = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null) runCatching {
-            val raw = appContext.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() } ?: error("Не удалось прочитать файл")
-            val root = JSONObject(raw)
-            require(root.optString("format") == "rika-income-backup") { "Это не резервная копия Rika Income" }
-            val restoredCategories = mutableListOf<CategoryEntity>()
-            val categoryArray = root.getJSONArray("categories")
-            for (i in 0 until categoryArray.length()) {
-                val c = categoryArray.getJSONObject(i)
-                restoredCategories += CategoryEntity(c.getLong("id"), c.getString("name"))
-            }
-            require(restoredCategories.map { it.id }.distinct().size == restoredCategories.size) { "В копии есть повторяющиеся категории" }
-            require(restoredCategories.map { it.name.trim().lowercase(Locale.ROOT) }.distinct().size == restoredCategories.size) { "В копии есть категории с одинаковыми названиями" }
-            val validCategoryIds = restoredCategories.map { it.id }.toSet()
-            val restoredIncome = mutableListOf<IncomeEntity>()
-            val incomeArray = root.getJSONArray("income")
-            require(incomeArray.length() <= 100000) { "Слишком много записей в резервной копии" }
-            for (i in 0 until incomeArray.length()) {
-                val item = incomeArray.getJSONObject(i)
-                val categoryValue = item.opt("categoryId")
-                val restoredCategoryId = if (categoryValue == null || categoryValue == JSONObject.NULL) null else (categoryValue as Number).toLong()
-                val restoredAmount = item.getLong("amount")
-                require(restoredAmount > 0) { "В резервной копии найдена некорректная сумма" }
-                require(restoredCategoryId == null || restoredCategoryId in validCategoryIds) { "Запись ссылается на отсутствующую категорию" }
-                restoredIncome += IncomeEntity(item.getLong("id"), restoredAmount,
-                    restoredCategoryId, item.getString("categoryName"), item.getLong("receivedAt"), item.optString("note"))
-            }
-            val restoredGoal = root.optLong("monthlyGoal", 0L)
-            require(restoredGoal >= 0L) { "Некорректная цель в резервной копии" }
-            scope.launch {
-                dao.replaceAllData(restoredCategories, restoredIncome)
-                monthlyGoal = restoredGoal
-                preferences.edit().putLong("monthly_goal", monthlyGoal).apply()
+
+    val exportBackup = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
+        if (uri != null) {
+            runCatching {
+                val root = JSONObject()
+                root.put("format", "rika-income-backup")
+                root.put("version", 1)
+                root.put("monthlyGoal", monthlyGoal)
+                val categoryArray = JSONArray()
+                categories.forEach { c -> categoryArray.put(JSONObject().put("id", c.id).put("name", c.name)) }
+                val incomeArray = JSONArray()
+                income.forEach { item ->
+                    incomeArray.put(JSONObject().put("id", item.id).put("amount", item.amount)
+                        .put("categoryId", item.categoryId ?: JSONObject.NULL).put("categoryName", item.categoryName)
+                        .put("receivedAt", item.receivedAt).put("note", item.note))
+                }
+                root.put("categories", categoryArray)
+                root.put("income", incomeArray)
+                val output = appContext.contentResolver.openOutputStream(uri) ?: error("Не удалось открыть файл для записи")
+                output.bufferedWriter().use { it.write(root.toString(2)) }
+            }.onSuccess {
+                snackbarMessage = "Резервная копия сохранена"
+            }.onFailure {
+                snackbarMessage = "Не удалось сохранить копию: " + (it.message ?: "ошибка файла")
             }
         }
     }
 
+    val importBackup = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            runCatching {
+                val raw = appContext.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
+                    ?: error("Не удалось прочитать файл")
+                parseBackup(raw)
+            }.onSuccess { pendingImport = it }
+                .onFailure { snackbarMessage = "Импорт не выполнен: " + (it.message ?: "неверный файл") }
+        }
+    }
     LaunchedEffect(Unit) {
         if (categories.isEmpty()) {
             listOf("Лабораторная", "Курсовая", "Практическая", "Контрольная", "Другое")
@@ -194,6 +186,7 @@ fun RikaApp(dao: IncomeDao, appContext: android.content.Context) {
         Surface(Modifier.fillMaxSize(), color = Bg) {
             Scaffold(
                 containerColor = Bg,
+                snackbarHost = { SnackbarHost(snackbarHostState) },
                 floatingActionButton = {
                     if (tab == Tab.HOME || tab == Tab.HISTORY) {
                         FloatingActionButton(onClick = { editing = null; showAdd = true }, containerColor = Accent, contentColor = Bg) {
@@ -242,6 +235,82 @@ fun RikaApp(dao: IncomeDao, appContext: android.content.Context) {
             confirmButton = { TextButton(onClick = { if (name.isNotBlank()) scope.launch { dao.addCategory(CategoryEntity(name = name.trim())) }; showCategory = false }) { Text("Добавить", color = Accent) } },
             dismissButton = { TextButton(onClick = { showCategory = false }) { Text("Отмена", color = Muted) } })
     }
+
+    pendingImport?.let { backup ->
+        AlertDialog(onDismissRequest = { pendingImport = null }, containerColor = Card,
+            title = { Text("Восстановить резервную копию?", color = MainText) },
+            text = { Text("Файл содержит " + backup.income.size + " поступлений и " + backup.categories.size +
+                " категорий. Текущие записи будут заменены. Это действие нельзя отменить.", color = Muted) },
+            confirmButton = {
+                TextButton(onClick = {
+                    pendingImport = null
+                    scope.launch {
+                        runCatching {
+                            dao.replaceAllData(backup.categories, backup.income)
+                            preferences.edit().putLong("monthly_goal", backup.monthlyGoal).apply()
+                            monthlyGoal = backup.monthlyGoal
+                        }.onSuccess {
+                            snackbarMessage = "Восстановлено: " + backup.income.size + " поступлений"
+                        }.onFailure {
+                            snackbarMessage = "Не удалось восстановить копию: " + (it.message ?: "ошибка базы данных")
+                        }
+                    }
+                }) { Text("Заменить данные", color = Color(0xFFFF8888)) }
+            },
+            dismissButton = { TextButton(onClick = { pendingImport = null }) { Text("Отмена", color = Muted) } })
+    }
+}
+
+private data class BackupData(
+    val categories: List<CategoryEntity>,
+    val income: List<IncomeEntity>,
+    val monthlyGoal: Long
+)
+
+private fun parseBackup(raw: String): BackupData {
+    val root = JSONObject(raw)
+    require(root.optString("format") == "rika-income-backup") { "Это не резервная копия Rika Income" }
+    require(root.optInt("version", 0) == 1) { "Версия резервной копии не поддерживается" }
+    val categoryArray = root.getJSONArray("categories")
+    require(categoryArray.length() <= 100) { "Слишком много категорий в файле" }
+    val restoredCategories = mutableListOf<CategoryEntity>()
+    for (i in 0 until categoryArray.length()) {
+        val category = categoryArray.getJSONObject(i)
+        val id = category.getLong("id")
+        val name = category.getString("name").trim()
+        require(id > 0L) { "Некорректный ID категории" }
+        require(name.isNotEmpty() && name.length <= 40) { "Некорректное название категории" }
+        restoredCategories += CategoryEntity(id, name)
+    }
+    require(restoredCategories.map { it.id }.distinct().size == restoredCategories.size) { "В копии есть повторяющиеся категории" }
+    require(restoredCategories.map { it.name.lowercase(Locale.ROOT) }.distinct().size == restoredCategories.size) { "В копии есть категории с одинаковыми названиями" }
+
+    val validCategoryIds = restoredCategories.map { it.id }.toSet()
+    val incomeArray = root.getJSONArray("income")
+    require(incomeArray.length() <= 100000) { "Слишком много записей в резервной копии" }
+    val restoredIncome = mutableListOf<IncomeEntity>()
+    for (i in 0 until incomeArray.length()) {
+        val item = incomeArray.getJSONObject(i)
+        val id = item.getLong("id")
+        val amount = item.getLong("amount")
+        val receivedAt = item.getLong("receivedAt")
+        val categoryValue = item.opt("categoryId")
+        val categoryId = if (categoryValue == null || categoryValue == JSONObject.NULL) null
+            else (categoryValue as? Number)?.toLong() ?: error("Некорректная категория у записи")
+        val categoryName = item.getString("categoryName").trim()
+        val note = item.optString("note")
+        require(id > 0L) { "Некорректный ID поступления" }
+        require(amount > 0L) { "В резервной копии найдена некорректная сумма" }
+        require(receivedAt > 0L) { "В резервной копии найдена некорректная дата" }
+        require(categoryId == null || categoryId in validCategoryIds) { "Запись ссылается на отсутствующую категорию" }
+        require(categoryName.isNotEmpty() && categoryName.length <= 80) { "Некорректное название категории в записи" }
+        require(note.length <= 2000) { "Слишком длинный комментарий в записи" }
+        restoredIncome += IncomeEntity(id, amount, categoryId, categoryName, receivedAt, note)
+    }
+    require(restoredIncome.map { it.id }.distinct().size == restoredIncome.size) { "В копии есть повторяющиеся записи" }
+    val goal = root.optLong("monthlyGoal", 0L)
+    require(goal >= 0L) { "Некорректная цель в резервной копии" }
+    return BackupData(restoredCategories, restoredIncome, goal)
 }
 
 @Composable
@@ -420,7 +489,7 @@ private fun HistoryScreen(income: List<IncomeEntity>, categories: List<CategoryE
     }
     LazyColumn(modifier.fillMaxSize().padding(horizontal = 18.dp), contentPadding = PaddingValues(top = 22.dp, bottom = 90.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         item { PageTitle("История", "ВСЕ ПОСТУПЛЕНИЯ") }
-        item { OutlinedTextField(query, { query = it }, modifier = Modifier.fillMaxWidth(), placeholder = { Text("Поиск по категории или комментарию") }, leadingIcon = { Icon(Icons.Default.Search, null, tint = Muted) }, singleLine = true, colors = rikaFieldColors()) }
+        item { OutlinedTextField(query, { query = it }, modifier = Modifier.fillMaxWidth(), placeholder = { Text("Сумма, дата, категория или комментарий") }, leadingIcon = { Icon(Icons.Default.Search, null, tint = Muted) }, singleLine = true, colors = rikaFieldColors()) }
         item {
             Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(7.dp)) {
                 filters.forEach { value ->
@@ -449,7 +518,14 @@ private fun HistoryScreen(income: List<IncomeEntity>, categories: List<CategoryE
                 }
             }
         }
-        if (filtered.isEmpty()) item { Text("Записей пока нет.", color = Muted) }
+        if (filtered.isEmpty()) item {
+            Text(
+                if (income.isEmpty()) "Поступлений пока нет. Нажми +, чтобы добавить первое."
+                else if (query.isNotBlank() || filter != "Все") "Ничего не найдено. Измени запрос или фильтр."
+                else "Записей пока нет.",
+                color = Muted, fontSize = 12.sp
+            )
+        }
     }
     pendingDelete?.let { item ->
         AlertDialog(onDismissRequest = { pendingDelete = null }, containerColor = Card,
@@ -657,7 +733,7 @@ private fun SettingsScreen(categories: List<CategoryEntity>, monthlyGoal: Long, 
             Panel {
                 Text("О ПРИЛОЖЕНИИ", color = Muted, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
                 Text("Rika Income", color = MainText, fontWeight = FontWeight.Bold)
-                Text("Версия 1.3.0 · Локальное хранение · Без аккаунта и облака", color = Muted, fontSize = 11.sp)
+                Text("Версия 1.3.2 · Локальное хранение · Без аккаунта и облака", color = Muted, fontSize = 11.sp)
             }
         }
     }
