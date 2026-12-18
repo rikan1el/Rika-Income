@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.3.3
+- The income form validates the amount before saving and supports the keyboard Done action.
+- Added clear feedback when saving or deleting records fails.
+- Limited amount and comment input to values supported by the backup format.
+
+
 ## 1.3.2
 - Backup restore validates all imported data before changing the database.
 - Import now asks for confirmation and reports success or failure.

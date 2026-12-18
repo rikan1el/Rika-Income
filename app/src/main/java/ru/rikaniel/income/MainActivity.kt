@@ -15,6 +15,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
@@ -27,6 +28,7 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -213,9 +215,19 @@ fun RikaApp(dao: IncomeDao, appContext: android.content.Context) {
             ) { padding ->
                 when (tab) {
                     Tab.HOME -> HomeScreen(income, categories, selectedMonth, monthlyGoal, { selectedMonth = it }, { editing = null; showAdd = true }, Modifier.padding(padding))
-                    Tab.HISTORY -> HistoryScreen(income, categories, Modifier.padding(padding), onEdit = { editing = it; showAdd = true }, onDelete = { scope.launch { dao.deleteIncome(it) } })
+                    Tab.HISTORY -> HistoryScreen(income, categories, Modifier.padding(padding), onEdit = { editing = it; showAdd = true }, onDelete = { item ->
+                        scope.launch {
+                            runCatching { dao.deleteIncome(item) }
+                                .onFailure { snackbarMessage = "Не удалось удалить поступление: " + (it.message ?: "ошибка базы данных") }
+                        }
+                    })
                     Tab.STATS -> StatsScreen(income, Modifier.padding(padding))
-                    Tab.SETTINGS -> SettingsScreen(categories, monthlyGoal, Modifier.padding(padding), onAdd = { showCategory = true }, onDelete = { if (categories.size > 1) scope.launch { dao.deleteCategory(it) } }, onSaveGoal = { monthlyGoal = it; preferences.edit().putLong("monthly_goal", it).apply() }, onExport = { exportBackup.launch("rika-income-backup.json") }, onImport = { importBackup.launch(arrayOf("application/json", "text/json", "*/*")) })
+                    Tab.SETTINGS -> SettingsScreen(categories, monthlyGoal, Modifier.padding(padding), onAdd = { showCategory = true }, onDelete = { category ->
+                        if (categories.size > 1) scope.launch {
+                            runCatching { dao.deleteCategory(category) }
+                                .onFailure { snackbarMessage = "Не удалось удалить категорию: " + (it.message ?: "ошибка базы данных") }
+                        }
+                    }, onSaveGoal = { monthlyGoal = it; preferences.edit().putLong("monthly_goal", it).apply() }, onExport = { exportBackup.launch("rika-income-backup.json") }, onImport = { importBackup.launch(arrayOf("application/json", "text/json", "*/*")) })
                 }
             }
         }
@@ -223,8 +235,17 @@ fun RikaApp(dao: IncomeDao, appContext: android.content.Context) {
 
     if (showAdd) {
         IncomeDialog(editing, categories, onDismiss = { showAdd = false }, onSave = { item ->
-            scope.launch { if (item.id == 0L) dao.addIncome(item) else dao.updateIncome(item) }
-            showAdd = false
+            val isNew = item.id == 0L
+            scope.launch {
+                runCatching {
+                    if (isNew) dao.addIncome(item) else dao.updateIncome(item)
+                }.onSuccess {
+                    showAdd = false
+                    snackbarMessage = if (isNew) "Поступление добавлено" else "Изменения сохранены"
+                }.onFailure {
+                    snackbarMessage = "Не удалось сохранить поступление: " + (it.message ?: "ошибка базы данных")
+                }
+            }
         })
     }
     if (showCategory) {
@@ -458,12 +479,33 @@ private fun IncomeDialog(
         if (existing == null) amountFocusRequester.requestFocus()
     }
     val selectedName = categories.firstOrNull { it.id == categoryId }?.name ?: existing?.categoryName ?: "Другое"
+    val parsedAmount = amount.toLongOrNull()
+    val amountValid = parsedAmount != null && parsedAmount > 0L
+    val saveIncome: () -> Unit = {
+        if (amountValid) onSave(IncomeEntity(existing?.id ?: 0, parsedAmount!!, categoryId, selectedName, date, note.trim()))
+    }
     AlertDialog(
         onDismissRequest = onDismiss, containerColor = Card,
         title = { Text(if (existing == null) "Новый доход" else "Изменить доход", color = MainText) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                OutlinedTextField(value = amount, onValueChange = { amount = it.filter(Char::isDigit) }, modifier = Modifier.focusRequester(amountFocusRequester), label = { Text("Сумма, ₽") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), singleLine = true, colors = rikaFieldColors())
+                OutlinedTextField(
+                    value = amount,
+                    onValueChange = { amount = it.filter(Char::isDigit).take(18) },
+                    modifier = Modifier.focusRequester(amountFocusRequester),
+                    label = { Text("Сумма, ₽") },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number, imeAction = ImeAction.Done),
+                    keyboardActions = KeyboardActions(onDone = { saveIncome() }),
+                    singleLine = true,
+                    colors = rikaFieldColors()
+                )
+                if (!amountValid) {
+                    Text(
+                        if (amount.isBlank()) "Укажи сумму поступления."
+                        else "Сумма должна быть больше нуля и помещаться в число.",
+                        color = Color(0xFFFF8888), fontSize = 11.sp
+                    )
+                }
                 Text("Категория", color = Muted, fontSize = 12.sp)
                 var expanded by remember { mutableStateOf(false) }
                 Box {
@@ -478,14 +520,11 @@ private fun IncomeDialog(
                         date = LocalDate.of(y, m + 1, day).atStartOfDay(ZoneId.systemDefault()).toInstant().toEpochMilli()
                     }, d.year, d.monthValue - 1, d.dayOfMonth).show()
                 }) { Icon(Icons.Default.CalendarMonth, null, tint = Accent); Spacer(Modifier.width(8.dp)); Text(Instant.ofEpochMilli(date).atZone(ZoneId.systemDefault()).format(DateTimeFormatter.ofPattern("dd.MM.yyyy")), color = Accent) }
-                OutlinedTextField(value = note, onValueChange = { note = it }, label = { Text("Комментарий (необязательно)") }, colors = rikaFieldColors())
+                OutlinedTextField(value = note, onValueChange = { note = it.take(2000) }, label = { Text("Комментарий (необязательно)") }, colors = rikaFieldColors())
             }
         },
         confirmButton = {
-            TextButton(onClick = {
-                val value = amount.toLongOrNull()
-                if (value != null && value > 0) onSave(IncomeEntity(existing?.id ?: 0, value, categoryId, selectedName, date, note.trim()))
-            }) { Text("Сохранить", color = Accent) }
+            TextButton(onClick = saveIncome, enabled = amountValid) { Text("Сохранить", color = Accent) }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Отмена", color = Muted) } }
     )
