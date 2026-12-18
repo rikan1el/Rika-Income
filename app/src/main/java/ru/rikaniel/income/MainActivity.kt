@@ -10,6 +10,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -408,7 +409,7 @@ private fun HistoryScreen(income: List<IncomeEntity>, categories: List<CategoryE
         item { PageTitle("История", "ВСЕ ПОСТУПЛЕНИЯ") }
         item { OutlinedTextField(query, { query = it }, modifier = Modifier.fillMaxWidth(), placeholder = { Text("Поиск по категории или комментарию") }, leadingIcon = { Icon(Icons.Default.Search, null, tint = Muted) }, singleLine = true, colors = rikaFieldColors()) }
         item {
-            Row(horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(7.dp)) {
                 filters.forEach { value ->
                     FilterChip(selected = filter == value, onClick = { filter = value },
                         label = { Text(value, maxLines = 1) },
@@ -494,6 +495,7 @@ private fun StatsScreen(income: List<IncomeEntity>, modifier: Modifier = Modifie
 @Composable
 private fun SettingsScreen(categories: List<CategoryEntity>, monthlyGoal: Long, modifier: Modifier = Modifier, onAdd: () -> Unit, onDelete: (CategoryEntity) -> Unit, onSaveGoal: (Long) -> Unit, onExport: () -> Unit, onImport: () -> Unit) {
     var goalText by remember(monthlyGoal) { mutableStateOf(if (monthlyGoal > 0) monthlyGoal.toString() else "") }
+    var pendingCategoryDelete by remember { mutableStateOf<CategoryEntity?>(null) }
     LazyColumn(modifier.fillMaxSize().padding(horizontal = 18.dp), contentPadding = PaddingValues(top = 22.dp, bottom = 90.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         item { PageTitle("Настройки", "RIKA / INCOME") }
         item {
@@ -508,7 +510,7 @@ private fun SettingsScreen(categories: List<CategoryEntity>, monthlyGoal: Long, 
                 categories.forEach { c ->
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                         Text(c.name, color = MainText, fontSize = 13.sp)
-                        IconButton(onClick = { onDelete(c) }) { Icon(Icons.Default.DeleteOutline, null, tint = Muted) }
+                        IconButton(onClick = { if (categories.size > 1) pendingCategoryDelete = c }) { Icon(Icons.Default.DeleteOutline, null, tint = Muted) }
                     }
                 }
             }
@@ -541,6 +543,13 @@ private fun SettingsScreen(categories: List<CategoryEntity>, monthlyGoal: Long, 
                 Text("Версия 1.2.0 · Локальное хранение · Без аккаунта и облака", color = Muted, fontSize = 11.sp)
             }
         }
+    }
+    pendingCategoryDelete?.let { category ->
+        AlertDialog(onDismissRequest = { pendingCategoryDelete = null }, containerColor = Card,
+            title = { Text("Удалить категорию?", color = MainText) },
+            text = { Text("Существующие поступления сохранят название «${category.name}», но категория исчезнет из списка.", color = Muted) },
+            confirmButton = { TextButton(onClick = { onDelete(category); pendingCategoryDelete = null }) { Text("Удалить", color = Color(0xFFFF7777)) } },
+            dismissButton = { TextButton(onClick = { pendingCategoryDelete = null }) { Text("Отмена", color = Muted) } })
     }
 }
 
