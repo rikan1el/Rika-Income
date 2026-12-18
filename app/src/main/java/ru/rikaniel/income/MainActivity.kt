@@ -411,7 +411,13 @@ private fun HistoryScreen(income: List<IncomeEntity>, categories: List<CategoryE
     var filter by remember { mutableStateOf("Все") }
     var pendingDelete by remember { mutableStateOf<IncomeEntity?>(null) }
     val filters = listOf("Все") + (categories.map { it.name } + income.map { it.categoryName }).distinct().sorted()
-    val filtered = income.filter { (query.isBlank() || it.categoryName.contains(query, true) || it.note.contains(query, true)) && (filter == "Все" || it.categoryName == filter) }
+    val filtered = income.filter {
+        val dateText = Instant.ofEpochMilli(it.receivedAt).atZone(ZoneId.systemDefault())
+            .format(DateTimeFormatter.ofPattern("dd.MM.yyyy"))
+        (query.isBlank() || it.categoryName.contains(query, true) || it.note.contains(query, true)
+            || it.amount.toString().contains(query) || dateText.contains(query)) &&
+            (filter == "Все" || it.categoryName == filter)
+    }
     LazyColumn(modifier.fillMaxSize().padding(horizontal = 18.dp), contentPadding = PaddingValues(top = 22.dp, bottom = 90.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         item { PageTitle("История", "ВСЕ ПОСТУПЛЕНИЯ") }
         item { OutlinedTextField(query, { query = it }, modifier = Modifier.fillMaxWidth(), placeholder = { Text("Поиск по категории или комментарию") }, leadingIcon = { Icon(Icons.Default.Search, null, tint = Muted) }, singleLine = true, colors = rikaFieldColors()) }
@@ -478,6 +484,11 @@ private fun StatsScreen(income: List<IncomeEntity>, modifier: Modifier = Modifie
     val categoryTotals = income.groupBy { it.categoryName }.mapValues { it.value.sumOf(IncomeEntity::amount) }
         .toList().sortedByDescending { it.second }
     var calendarMonth by remember { mutableStateOf(YearMonth.now()) }
+    var selectedDate by remember(calendarMonth) { mutableStateOf<LocalDate?>(null) }
+    val selectedDayItems = selectedDate?.let { day ->
+        income.filter { Instant.ofEpochMilli(it.receivedAt).atZone(zone).toLocalDate() == day }
+            .sortedByDescending { it.receivedAt }
+    } ?: emptyList()
     val firstDay = calendarMonth.atDay(1)
     val offset = firstDay.dayOfWeek.value - 1
     val days: List<LocalDate?> = List(offset) { null } +
@@ -506,11 +517,19 @@ private fun StatsScreen(income: List<IncomeEntity>, modifier: Modifier = Modifie
                 days.chunked(7).forEach { week ->
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(3.dp)) {
                         week.forEach { date ->
-                            Box(Modifier.weight(1f).height(43.dp).padding(2.dp).then(if (date != null && dailyTotals.containsKey(date)) Modifier.background(Secondary, RoundedCornerShape(4.dp)) else Modifier),
-                                contentAlignment = Alignment.Center) {
+                            Box(
+                                Modifier.weight(1f).height(43.dp).padding(2.dp)
+                                    .then(if (date == selectedDate) Modifier.background(Accent, RoundedCornerShape(4.dp))
+                                        else if (date != null && dailyTotals.containsKey(date)) Modifier.background(Secondary, RoundedCornerShape(4.dp)) else Modifier)
+                                    .clickable(enabled = date != null) { selectedDate = date },
+                                contentAlignment = Alignment.Center
+                            ) {
                                 if (date != null) Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
-                                    Text(date.dayOfMonth.toString(), color = if (dailyTotals.containsKey(date)) Accent else MainText, fontSize = 12.sp, fontWeight = if (dailyTotals.containsKey(date)) FontWeight.Bold else FontWeight.Normal)
-                                    if (dailyTotals.containsKey(date)) Box(Modifier.size(4.dp).background(Accent, RoundedCornerShape(50)))
+                                    Text(date.dayOfMonth.toString(),
+                                        color = if (date == selectedDate) Bg else if (dailyTotals.containsKey(date)) Accent else MainText,
+                                        fontSize = 12.sp,
+                                        fontWeight = if (date == selectedDate || dailyTotals.containsKey(date)) FontWeight.Bold else FontWeight.Normal)
+                                    if (dailyTotals.containsKey(date)) Box(Modifier.size(4.dp).background(if (date == selectedDate) Bg else Accent, RoundedCornerShape(50)))
                                 }
                             }
                         }
@@ -519,6 +538,30 @@ private fun StatsScreen(income: List<IncomeEntity>, modifier: Modifier = Modifie
                 }
                 val calendarSum = dailyTotals.filterKeys { YearMonth.from(it) == calendarMonth }.values.sum()
                 Text("За месяц: ${money(calendarSum)} · ${dailyTotals.keys.count { YearMonth.from(it) == calendarMonth }} дней с доходом", color = Muted, fontSize = 11.sp)
+                if (selectedDate != null) {
+                    Spacer(Modifier.height(12.dp))
+                    Divider(color = Border)
+                    Spacer(Modifier.height(10.dp))
+                    Text(selectedDate!!.format(DateTimeFormatter.ofPattern("d MMMM yyyy", Locale("ru"))).replaceFirstChar { it.uppercase() },
+                        color = MainText, fontWeight = FontWeight.SemiBold)
+                    Text("Итого за день: ${money(selectedDayItems.sumOf { it.amount })} · ${selectedDayItems.size} поступлений",
+                        color = Accent, fontSize = 12.sp)
+                    if (selectedDayItems.isEmpty()) {
+                        Text("В этот день поступлений не было.", color = Muted, fontSize = 11.sp)
+                    } else {
+                        selectedDayItems.forEach { entry ->
+                            Row(Modifier.fillMaxWidth().padding(top = 9.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                                Column(Modifier.weight(1f)) {
+                                    Text(entry.categoryName, color = MainText, fontSize = 12.sp)
+                                    if (entry.note.isNotBlank()) Text(entry.note, color = Muted, fontSize = 10.sp)
+                                }
+                                Text("+${money(entry.amount)}", color = Accent, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                            }
+                        }
+                    }
+                } else {
+                    Text("Нажми на день, чтобы посмотреть поступления.", color = Muted, fontSize = 11.sp)
+                }
             }
         }
         item {
