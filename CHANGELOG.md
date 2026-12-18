@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.3.4
+- Added the three latest income entries to the home screen with direct editing.
+- Added a shortcut from the home screen to the full history.
+- History now shows the number and total amount of filtered entries.
+- Backup validation now requires at least one category.
+
+
 ## 1.3.3
 - The income form validates the amount before saving and supports the keyboard Done action.
 - Added clear feedback when saving or deleting records fails.
