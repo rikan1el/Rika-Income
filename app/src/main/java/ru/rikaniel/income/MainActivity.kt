@@ -232,7 +232,24 @@ fun RikaApp(dao: IncomeDao, appContext: android.content.Context) {
         AlertDialog(onDismissRequest = { showCategory = false }, containerColor = Card,
             title = { Text("Новая категория", color = MainText) },
             text = { OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text("Название") }, singleLine = true, colors = rikaFieldColors()) },
-            confirmButton = { TextButton(onClick = { if (name.isNotBlank()) scope.launch { dao.addCategory(CategoryEntity(name = name.trim())) }; showCategory = false }) { Text("Добавить", color = Accent) } },
+            confirmButton = {
+                TextButton(onClick = {
+                    val cleanName = name.trim()
+                    when {
+                        cleanName.isEmpty() -> snackbarMessage = "Введи название категории"
+                        cleanName.length > 40 -> snackbarMessage = "Название категории: максимум 40 символов"
+                        categories.any { it.name.equals(cleanName, ignoreCase = true) } -> snackbarMessage = "Такая категория уже существует"
+                        else -> {
+                            scope.launch {
+                                runCatching { dao.addCategory(CategoryEntity(name = cleanName)) }
+                                    .onSuccess { snackbarMessage = "Категория добавлена" }
+                                    .onFailure { snackbarMessage = "Не удалось добавить категорию" }
+                            }
+                            showCategory = false
+                        }
+                    }
+                }) { Text("Добавить", color = Accent) }
+            },
             dismissButton = { TextButton(onClick = { showCategory = false }) { Text("Отмена", color = Muted) } })
     }
 
