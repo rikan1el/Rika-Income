@@ -451,11 +451,28 @@ private fun HistoryScreen(income: List<IncomeEntity>, categories: List<CategoryE
 
 @Composable
 private fun StatsScreen(income: List<IncomeEntity>, modifier: Modifier = Modifier) {
+    val zone = ZoneId.systemDefault()
     val total = income.sumOf { it.amount }
-    val allMonths = income.groupBy { YearMonth.from(Instant.ofEpochMilli(it.receivedAt).atZone(ZoneId.systemDefault())) }
+    val allMonths = income.groupBy { YearMonth.from(Instant.ofEpochMilli(it.receivedAt).atZone(zone)) }
         .mapValues { it.value.sumOf(IncomeEntity::amount) }
     val byMonth = allMonths.toList().sortedBy { it.first }.takeLast(6)
-    val best = allMonths.maxByOrNull { it.value }
+    val bestMonth = allMonths.maxByOrNull { it.value }
+    val dailyTotals = income.groupBy { Instant.ofEpochMilli(it.receivedAt).atZone(zone).toLocalDate() }
+        .mapValues { it.value.sumOf(IncomeEntity::amount) }
+    val bestDay = dailyTotals.maxByOrNull { it.value }
+    val weeklyTotals = income.groupBy {
+        val date = Instant.ofEpochMilli(it.receivedAt).atZone(zone).toLocalDate()
+        date.with(WeekFields.of(Locale("ru")).dayOfWeek(), 1)
+    }.mapValues { it.value.sumOf(IncomeEntity::amount) }
+    val bestWeek = weeklyTotals.maxByOrNull { it.value }
+    val categoryTotals = income.groupBy { it.categoryName }.mapValues { it.value.sumOf(IncomeEntity::amount) }
+        .toList().sortedByDescending { it.second }
+    var calendarMonth by remember { mutableStateOf(YearMonth.now()) }
+    val firstDay = calendarMonth.atDay(1)
+    val offset = firstDay.dayOfWeek.value - 1
+    val days = (0 until offset).map<Int, LocalDate?> { null } +
+        (1..calendarMonth.lengthOfMonth()).map { calendarMonth.atDay(it) }
+    val fmt = DateTimeFormatter.ofPattern("LLLL yyyy", Locale("ru"))
     LazyColumn(modifier.fillMaxSize().padding(horizontal = 18.dp), contentPadding = PaddingValues(top = 22.dp, bottom = 90.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
         item { PageTitle("Статистика", "АНАЛИТИКА ЗА ВСЁ ВРЕМЯ") }
         item {
@@ -467,27 +484,73 @@ private fun StatsScreen(income: List<IncomeEntity>, modifier: Modifier = Modifie
         }
         item {
             Panel {
-                Text("ДИНАМИКА ПО МЕСЯЦАМ", color = Muted, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
+                Text("КАЛЕНДАРЬ ПОСТУПЛЕНИЙ", color = Muted, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                    TextButton(onClick = { calendarMonth = calendarMonth.minusMonths(1) }) { Text("‹", color = Accent, fontSize = 20.sp) }
+                    Text(calendarMonth.format(fmt).replaceFirstChar { it.uppercase() }, color = MainText, fontWeight = FontWeight.SemiBold)
+                    TextButton(onClick = { calendarMonth = calendarMonth.plusMonths(1) }) { Text("›", color = Accent, fontSize = 20.sp) }
+                }
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceAround) {
+                    listOf("ПН", "ВТ", "СР", "ЧТ", "ПТ", "СБ", "ВС").forEach { Text(it, color = Muted, fontSize = 9.sp, modifier = Modifier.weight(1f), textAlign = androidx.compose.ui.text.style.TextAlign.Center) }
+                }
+                days.chunked(7).forEach { week ->
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+                        week.forEach { date ->
+                            Box(Modifier.weight(1f).height(43.dp).padding(2.dp).then(if (date != null && dailyTotals.containsKey(date)) Modifier.background(Secondary, RoundedCornerShape(4.dp)) else Modifier),
+                                contentAlignment = Alignment.Center) {
+                                if (date != null) Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
+                                    Text(date.dayOfMonth.toString(), color = if (dailyTotals.containsKey(date)) Accent else MainText, fontSize = 12.sp, fontWeight = if (dailyTotals.containsKey(date)) FontWeight.Bold else FontWeight.Normal)
+                                    if (dailyTotals.containsKey(date)) Box(Modifier.size(4.dp).background(Accent, RoundedCornerShape(50)))
+                                }
+                            }
+                        }
+                        repeat(7-week.size) { Spacer(Modifier.weight(1f)) }
+                    }
+                }
+                val calendarSum = dailyTotals.filterKeys { YearMonth.from(it) == calendarMonth }.values.sum()
+                Text("За месяц: ${money(calendarSum)} · ${dailyTotals.keys.count { YearMonth.from(it) == calendarMonth }} дней с доходом", color = Muted, fontSize = 11.sp)
+            }
+        }
+        item {
+            Panel {
+                Text("СРАВНЕНИЕ МЕСЯЦЕВ", color = Muted, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
                 Spacer(Modifier.height(14.dp))
                 val max = (byMonth.maxOfOrNull { it.second } ?: 1L).coerceAtLeast(1L)
-                Row(Modifier.fillMaxWidth().height(150.dp), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.Bottom) {
-                    byMonth.forEach { (month, amount) ->
-                        Column(Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Bottom) {
-                            Text(compact(amount), color = Muted, fontSize = 9.sp)
-                            Spacer(Modifier.height(4.dp))
-                            Box(Modifier.fillMaxWidth().height((100f * (amount.toFloat() / max).coerceIn(0.04f, 1f)).dp).background(Accent, RoundedCornerShape(topStart = 3.dp, topEnd = 3.dp)))
-                            Spacer(Modifier.height(5.dp))
-                            Text(month.format(DateTimeFormatter.ofPattern("LLL yy", Locale("ru"))), color = Muted, fontSize = 9.sp, maxLines = 1)
+                byMonth.forEachIndexed { index, (month, amount) ->
+                    val previous = byMonth.getOrNull(index - 1)?.second
+                    val delta = if (previous != null && previous > 0) ((amount - previous).toDouble() / previous * 100).toInt() else null
+                    Column(Modifier.padding(bottom = 12.dp)) {
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                            Text(month.format(DateTimeFormatter.ofPattern("LLL yy", Locale("ru"))).replaceFirstChar { it.uppercase() }, color = MainText, fontSize = 12.sp)
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                if (delta != null) Text(" ${if (delta >= 0) "+" else ""}$delta%", color = if (delta >= 0) Accent else Color(0xFFFF8888), fontSize = 10.sp)
+                                Spacer(Modifier.width(8.dp))
+                                Text(money(amount), color = MainText, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                            }
+                        }
+                        Spacer(Modifier.height(5.dp))
+                        Box(Modifier.fillMaxWidth().height(5.dp).background(Border, RoundedCornerShape(5.dp))) {
+                            Box(Modifier.fillMaxHeight().fillMaxWidth((amount.toFloat()/max).coerceIn(0f,1f)).background(Accent, RoundedCornerShape(5.dp)))
                         }
                     }
                 }
+                if (byMonth.isEmpty()) Text("Пока нет данных для сравнения.", color = Muted, fontSize = 12.sp)
             }
         }
         item {
             Panel {
                 Text("РЕКОРДЫ", color = Muted, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
                 Text("Самый прибыльный месяц", color = Muted, fontSize = 11.sp)
-                Text(best?.let { "${it.key.format(DateTimeFormatter.ofPattern("LLLL yyyy", Locale("ru")))} — ${money(it.value)}" } ?: "—", color = MainText, fontWeight = FontWeight.Bold)
+                Text(bestMonth?.let { "${it.key.format(fmt)} — ${money(it.value)}" } ?: "—", color = MainText, fontWeight = FontWeight.Bold)
+                Spacer(Modifier.height(10.dp))
+                Text("Самый прибыльный день", color = Muted, fontSize = 11.sp)
+                Text(bestDay?.let { "${it.key.format(DateTimeFormatter.ofPattern("dd MMMM yyyy", Locale("ru")))} — ${money(it.value)}" } ?: "—", color = MainText, fontWeight = FontWeight.Bold)
+                Spacer(Modifier.height(10.dp))
+                Text("Самая прибыльная неделя", color = Muted, fontSize = 11.sp)
+                Text(bestWeek?.let { "с ${it.key.format(DateTimeFormatter.ofPattern("dd.MM.yyyy"))} — ${money(it.value)}" } ?: "—", color = MainText, fontWeight = FontWeight.Bold)
+                Spacer(Modifier.height(10.dp))
+                Text("Лучшая категория", color = Muted, fontSize = 11.sp)
+                Text(categoryTotals.firstOrNull()?.let { "${it.first} — ${money(it.second)}" } ?: "—", color = MainText, fontWeight = FontWeight.Bold)
             }
         }
     }
