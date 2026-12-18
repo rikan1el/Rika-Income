@@ -23,6 +23,8 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -365,13 +367,17 @@ private fun IncomeDialog(
     var note by remember(existing) { mutableStateOf(existing?.note ?: "") }
     var date by remember(existing) { mutableStateOf(existing?.receivedAt ?: System.currentTimeMillis()) }
     val context = androidx.compose.ui.platform.LocalContext.current
+    val amountFocusRequester = remember(existing) { FocusRequester() }
+    LaunchedEffect(existing) {
+        if (existing == null) amountFocusRequester.requestFocus()
+    }
     val selectedName = categories.firstOrNull { it.id == categoryId }?.name ?: existing?.categoryName ?: "Другое"
     AlertDialog(
         onDismissRequest = onDismiss, containerColor = Card,
         title = { Text(if (existing == null) "Новый доход" else "Изменить доход", color = MainText) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                OutlinedTextField(value = amount, onValueChange = { amount = it.filter(Char::isDigit) }, label = { Text("Сумма, ₽") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), singleLine = true, colors = rikaFieldColors())
+                OutlinedTextField(value = amount, onValueChange = { amount = it.filter(Char::isDigit) }, modifier = Modifier.focusRequester(amountFocusRequester), label = { Text("Сумма, ₽") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), singleLine = true, colors = rikaFieldColors())
                 Text("Категория", color = Muted, fontSize = 12.sp)
                 var expanded by remember { mutableStateOf(false) }
                 Box {
