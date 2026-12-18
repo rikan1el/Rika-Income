@@ -4,6 +4,8 @@ import android.app.DatePickerDialog
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -31,6 +33,8 @@ import java.time.*
 import java.time.format.DateTimeFormatter
 import java.time.temporal.WeekFields
 import java.util.Locale
+import org.json.JSONArray
+import org.json.JSONObject
 
 private val Bg = Color(0xFF10110F)
 private val Card = Color(0xFF151713)
@@ -68,6 +72,10 @@ interface IncomeDao {
     @Delete suspend fun deleteIncome(item: IncomeEntity)
     @Insert suspend fun addCategory(item: CategoryEntity)
     @Delete suspend fun deleteCategory(item: CategoryEntity)
+    @Query("DELETE FROM income") suspend fun clearIncome()
+    @Query("DELETE FROM categories") suspend fun clearCategories()
+    @Insert(onConflict = OnConflictStrategy.REPLACE) suspend fun restoreIncome(items: List<IncomeEntity>)
+    @Insert(onConflict = OnConflictStrategy.REPLACE) suspend fun restoreCategories(items: List<CategoryEntity>)
 }
 
 @Database(entities = [IncomeEntity::class, CategoryEntity::class], version = 1, exportSchema = false)
@@ -85,14 +93,14 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val dao = RikaDb.get(this).dao()
-        setContent { RikaApp(dao) }
+        setContent { RikaApp(dao, applicationContext) }
     }
 }
 
 private enum class Tab { HOME, HISTORY, STATS, SETTINGS }
 
 @Composable
-fun RikaApp(dao: IncomeDao) {
+fun RikaApp(dao: IncomeDao, appContext: android.content.Context) {
     val scope = rememberCoroutineScope()
     val income by dao.allIncome().collectAsState(initial = emptyList())
     val categories by dao.categories().collectAsState(initial = emptyList())
@@ -101,6 +109,58 @@ fun RikaApp(dao: IncomeDao) {
     var showAdd by remember { mutableStateOf(false) }
     var showCategory by remember { mutableStateOf(false) }
     var selectedMonth by remember { mutableStateOf(YearMonth.now()) }
+    val preferences = remember { appContext.getSharedPreferences("rika_income_prefs", android.content.Context.MODE_PRIVATE) }
+    var monthlyGoal by remember { mutableLongStateOf(preferences.getLong("monthly_goal", 0L)) }
+
+    val exportBackup = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
+        if (uri != null) runCatching {
+            val root = JSONObject()
+            root.put("format", "rika-income-backup")
+            root.put("version", 1)
+            root.put("monthlyGoal", monthlyGoal)
+            val categoryArray = JSONArray()
+            categories.forEach { c -> categoryArray.put(JSONObject().put("id", c.id).put("name", c.name)) }
+            val incomeArray = JSONArray()
+            income.forEach { item ->
+                incomeArray.put(JSONObject().put("id", item.id).put("amount", item.amount)
+                    .put("categoryId", item.categoryId ?: JSONObject.NULL).put("categoryName", item.categoryName)
+                    .put("receivedAt", item.receivedAt).put("note", item.note))
+            }
+            root.put("categories", categoryArray)
+            root.put("income", incomeArray)
+            appContext.contentResolver.openOutputStream(uri)?.bufferedWriter()?.use { it.write(root.toString(2)) }
+        }
+    }
+    val importBackup = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) runCatching {
+            val raw = appContext.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() } ?: error("Не удалось прочитать файл")
+            val root = JSONObject(raw)
+            require(root.optString("format") == "rika-income-backup") { "Это не резервная копия Rika Income" }
+            val restoredCategories = mutableListOf<CategoryEntity>()
+            val categoryArray = root.getJSONArray("categories")
+            for (i in 0 until categoryArray.length()) {
+                val c = categoryArray.getJSONObject(i)
+                restoredCategories += CategoryEntity(c.getLong("id"), c.getString("name"))
+            }
+            val restoredIncome = mutableListOf<IncomeEntity>()
+            val incomeArray = root.getJSONArray("income")
+            for (i in 0 until incomeArray.length()) {
+                val item = incomeArray.getJSONObject(i)
+                val categoryValue = item.opt("categoryId")
+                restoredIncome += IncomeEntity(item.getLong("id"), item.getLong("amount"),
+                    if (categoryValue == null || categoryValue == JSONObject.NULL) null else (categoryValue as Number).toLong(),
+                    item.getString("categoryName"), item.getLong("receivedAt"), item.optString("note"))
+            }
+            scope.launch {
+                dao.clearIncome()
+                dao.clearCategories()
+                if (restoredCategories.isNotEmpty()) dao.restoreCategories(restoredCategories)
+                if (restoredIncome.isNotEmpty()) dao.restoreIncome(restoredIncome)
+                monthlyGoal = root.optLong("monthlyGoal", 0L)
+                preferences.edit().putLong("monthly_goal", monthlyGoal).apply()
+            }
+        }
+    }
 
     LaunchedEffect(Unit) {
         if (categories.isEmpty()) {
@@ -141,10 +201,10 @@ fun RikaApp(dao: IncomeDao) {
                 }
             ) { padding ->
                 when (tab) {
-                    Tab.HOME -> HomeScreen(income, categories, selectedMonth, { selectedMonth = it }, { editing = null; showAdd = true }, Modifier.padding(padding))
+                    Tab.HOME -> HomeScreen(income, categories, selectedMonth, monthlyGoal, { selectedMonth = it }, { editing = null; showAdd = true }, Modifier.padding(padding))
                     Tab.HISTORY -> HistoryScreen(income, Modifier.padding(padding), onEdit = { editing = it; showAdd = true }, onDelete = { scope.launch { dao.deleteIncome(it) } })
                     Tab.STATS -> StatsScreen(income, Modifier.padding(padding))
-                    Tab.SETTINGS -> SettingsScreen(categories, Modifier.padding(padding), onAdd = { showCategory = true }, onDelete = { scope.launch { dao.deleteCategory(it) } })
+                    Tab.SETTINGS -> SettingsScreen(categories, monthlyGoal, Modifier.padding(padding), onAdd = { showCategory = true }, onDelete = { if (categories.size > 1) scope.launch { dao.deleteCategory(it) } }, onSaveGoal = { monthlyGoal = it; preferences.edit().putLong("monthly_goal", it).apply() }, onExport = { exportBackup.launch("rika-income-backup.json") }, onImport = { importBackup.launch(arrayOf("application/json", "text/json", "*/*")) })
                 }
             }
         }
@@ -181,7 +241,7 @@ private fun Panel(modifier: Modifier = Modifier, content: @Composable ColumnScop
 
 @Composable
 private fun HomeScreen(
-    income: List<IncomeEntity>, categories: List<CategoryEntity>, month: YearMonth,
+    income: List<IncomeEntity>, categories: List<CategoryEntity>, month: YearMonth, monthlyGoal: Long,
     onMonth: (YearMonth) -> Unit, onAdd: () -> Unit, modifier: Modifier = Modifier
 ) {
     val monthItems = income.filter { YearMonth.from(Instant.ofEpochMilli(it.receivedAt).atZone(ZoneId.systemDefault())) == month }
@@ -211,6 +271,21 @@ private fun HomeScreen(
             }
             Text(money(total), color = MainText, fontSize = 38.sp, fontWeight = FontWeight.Bold, letterSpacing = (-2).sp)
             Text("${monthItems.size} поступлений", color = Muted, fontSize = 12.sp)
+        }
+        if (monthlyGoal > 0) item {
+            val progress = (total.toFloat() / monthlyGoal.toFloat()).coerceIn(0f, 1f)
+            Panel {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    Text("ЦЕЛЬ МЕСЯЦА", color = Muted, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
+                    Text("${(progress * 100).toInt()}%", color = Accent, fontWeight = FontWeight.Bold)
+                }
+                Spacer(Modifier.height(9.dp))
+                Box(Modifier.fillMaxWidth().height(6.dp).background(Border, RoundedCornerShape(8.dp))) {
+                    Box(Modifier.fillMaxHeight().fillMaxWidth(progress).background(Accent, RoundedCornerShape(8.dp)))
+                }
+                Spacer(Modifier.height(7.dp))
+                Text(if (total >= monthlyGoal) "Цель выполнена · ${money(total - monthlyGoal)} сверх плана" else "Осталось ${money(monthlyGoal - total)} до цели ${money(monthlyGoal)}", color = Muted, fontSize = 11.sp)
+            }
         }
         item {
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -342,9 +417,10 @@ private fun HistoryScreen(income: List<IncomeEntity>, modifier: Modifier = Modif
 @Composable
 private fun StatsScreen(income: List<IncomeEntity>, modifier: Modifier = Modifier) {
     val total = income.sumOf { it.amount }
-    val byMonth = income.groupBy { YearMonth.from(Instant.ofEpochMilli(it.receivedAt).atZone(ZoneId.systemDefault())) }
-        .mapValues { it.value.sumOf(IncomeEntity::amount) }.toList().sortedBy { it.first }.takeLast(6)
-    val best = byMonth.maxByOrNull { it.second }
+    val allMonths = income.groupBy { YearMonth.from(Instant.ofEpochMilli(it.receivedAt).atZone(ZoneId.systemDefault())) }
+        .mapValues { it.value.sumOf(IncomeEntity::amount) }
+    val byMonth = allMonths.toList().sortedBy { it.first }.takeLast(6)
+    val best = allMonths.maxByOrNull { it.value }
     LazyColumn(modifier.fillMaxSize().padding(horizontal = 18.dp), contentPadding = PaddingValues(top = 22.dp, bottom = 90.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
         item { PageTitle("Статистика", "АНАЛИТИКА ЗА ВСЁ ВРЕМЯ") }
         item {
@@ -359,14 +435,14 @@ private fun StatsScreen(income: List<IncomeEntity>, modifier: Modifier = Modifie
                 Text("ДИНАМИКА ПО МЕСЯЦАМ", color = Muted, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
                 Spacer(Modifier.height(14.dp))
                 val max = (byMonth.maxOfOrNull { it.second } ?: 1L).coerceAtLeast(1L)
-                Row(Modifier.fillMaxWidth().height(150.dp), horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.Bottom) {
+                Row(Modifier.fillMaxWidth().height(150.dp), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.Bottom) {
                     byMonth.forEach { (month, amount) ->
                         Column(Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Bottom) {
                             Text(compact(amount), color = Muted, fontSize = 9.sp)
                             Spacer(Modifier.height(4.dp))
-                            Box(Modifier.fillMaxWidth().fillMaxHeight((amount.toFloat() / max).coerceIn(0.04f, 1f)).background(Accent, RoundedCornerShape(topStart = 3.dp, topEnd = 3.dp)))
+                            Box(Modifier.fillMaxWidth().height((100f * (amount.toFloat() / max).coerceIn(0.04f, 1f)).dp).background(Accent, RoundedCornerShape(topStart = 3.dp, topEnd = 3.dp)))
                             Spacer(Modifier.height(5.dp))
-                            Text(month.month.getDisplayName(java.time.format.TextStyle.SHORT, Locale("ru")), color = Muted, fontSize = 9.sp)
+                            Text(month.format(DateTimeFormatter.ofPattern("LLL yy", Locale("ru"))), color = Muted, fontSize = 9.sp, maxLines = 1)
                         }
                     }
                 }
@@ -376,14 +452,15 @@ private fun StatsScreen(income: List<IncomeEntity>, modifier: Modifier = Modifie
             Panel {
                 Text("РЕКОРДЫ", color = Muted, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
                 Text("Самый прибыльный месяц", color = Muted, fontSize = 11.sp)
-                Text(best?.let { "${it.first.month.getDisplayName(java.time.format.TextStyle.FULL, Locale("ru"))} — ${money(it.second)}" } ?: "—", color = MainText, fontWeight = FontWeight.Bold)
+                Text(best?.let { "${it.key.format(DateTimeFormatter.ofPattern("LLLL yyyy", Locale("ru")))} — ${money(it.value)}" } ?: "—", color = MainText, fontWeight = FontWeight.Bold)
             }
         }
     }
 }
 
 @Composable
-private fun SettingsScreen(categories: List<CategoryEntity>, modifier: Modifier = Modifier, onAdd: () -> Unit, onDelete: (CategoryEntity) -> Unit) {
+private fun SettingsScreen(categories: List<CategoryEntity>, monthlyGoal: Long, modifier: Modifier = Modifier, onAdd: () -> Unit, onDelete: (CategoryEntity) -> Unit, onSaveGoal: (Long) -> Unit, onExport: () -> Unit, onImport: () -> Unit) {
+    var goalText by remember(monthlyGoal) { mutableStateOf(if (monthlyGoal > 0) monthlyGoal.toString() else "") }
     LazyColumn(modifier.fillMaxSize().padding(horizontal = 18.dp), contentPadding = PaddingValues(top = 22.dp, bottom = 90.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         item { PageTitle("Настройки", "RIKA / INCOME") }
         item {
@@ -405,13 +482,48 @@ private fun SettingsScreen(categories: List<CategoryEntity>, modifier: Modifier 
         }
         item {
             Panel {
+                Text("ЦЕЛЬ ЗАРАБОТКА", color = Muted, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
+                Text("План на каждый месяц", color = MainText, fontWeight = FontWeight.SemiBold)
+                OutlinedTextField(value = goalText, onValueChange = { goalText = it.filter(Char::isDigit) }, label = { Text("Сумма цели, ₽") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), singleLine = true, modifier = Modifier.fillMaxWidth(), colors = rikaFieldColors())
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                    TextButton(onClick = { onSaveGoal(goalText.toLongOrNull()?.coerceAtLeast(0L) ?: 0L) }) { Text("Сохранить цель", color = Accent) }
+                }
+            }
+        }
+        item {
+            Panel {
+                Text("РЕЗЕРВНАЯ КОПИЯ", color = Muted, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
+                Text("Сохрани или восстанови все поступления и категории.", color = MainText, fontSize = 12.sp)
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    TextButton(onClick = onExport) { Icon(Icons.Default.Upload, null, tint = Accent); Text("Экспорт", color = Accent) }
+                    TextButton(onClick = onImport) { Icon(Icons.Default.Download, null, tint = Accent); Text("Импорт", color = Accent) }
+                }
+                Text("Импорт заменит текущие записи данными из файла.", color = Muted, fontSize = 10.sp)
+            }
+        }
+        item {
+            Panel {
                 Text("О ПРИЛОЖЕНИИ", color = Muted, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
                 Text("Rika Income", color = MainText, fontWeight = FontWeight.Bold)
-                Text("Версия 1.0.0 · Локальное хранение · Без аккаунта и облака", color = Muted, fontSize = 11.sp)
+                Text("Версия 1.2.0 · Локальное хранение · Без аккаунта и облака", color = Muted, fontSize = 11.sp)
             }
         }
     }
 }
+
+
+@Composable
+private fun rikaFieldColors() = OutlinedTextFieldDefaults.colors(
+    focusedTextColor = MainText,
+    unfocusedTextColor = MainText,
+    focusedBorderColor = Accent,
+    unfocusedBorderColor = Border,
+    focusedLabelColor = Accent,
+    unfocusedLabelColor = Muted,
+    cursorColor = Accent,
+    focusedContainerColor = Secondary,
+    unfocusedContainerColor = Secondary
+)
 
 private fun money(value: Long): String = "%,d ₽".format(Locale("ru", "RU"), value).replace(',', ' ')
 private fun compact(value: Long): String = if (value >= 1000) "${value / 1000}к" else value.toString()
