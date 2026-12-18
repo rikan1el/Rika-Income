@@ -76,6 +76,14 @@ interface IncomeDao {
     @Query("DELETE FROM categories") suspend fun clearCategories()
     @Insert(onConflict = OnConflictStrategy.REPLACE) suspend fun restoreIncome(items: List<IncomeEntity>)
     @Insert(onConflict = OnConflictStrategy.REPLACE) suspend fun restoreCategories(items: List<CategoryEntity>)
+
+    @Transaction
+    suspend fun replaceAllData(newCategories: List<CategoryEntity>, newIncome: List<IncomeEntity>) {
+        clearIncome()
+        clearCategories()
+        if (newCategories.isNotEmpty()) restoreCategories(newCategories)
+        if (newIncome.isNotEmpty()) restoreIncome(newIncome)
+    }
 }
 
 @Database(entities = [IncomeEntity::class, CategoryEntity::class], version = 1, exportSchema = false)
@@ -142,21 +150,27 @@ fun RikaApp(dao: IncomeDao, appContext: android.content.Context) {
                 val c = categoryArray.getJSONObject(i)
                 restoredCategories += CategoryEntity(c.getLong("id"), c.getString("name"))
             }
+            require(restoredCategories.map { it.id }.distinct().size == restoredCategories.size) { "В копии есть повторяющиеся категории" }
+            require(restoredCategories.map { it.name.trim().lowercase(Locale.ROOT) }.distinct().size == restoredCategories.size) { "В копии есть категории с одинаковыми названиями" }
+            val validCategoryIds = restoredCategories.map { it.id }.toSet()
             val restoredIncome = mutableListOf<IncomeEntity>()
             val incomeArray = root.getJSONArray("income")
+            require(incomeArray.length() <= 100000) { "Слишком много записей в резервной копии" }
             for (i in 0 until incomeArray.length()) {
                 val item = incomeArray.getJSONObject(i)
                 val categoryValue = item.opt("categoryId")
-                restoredIncome += IncomeEntity(item.getLong("id"), item.getLong("amount"),
-                    if (categoryValue == null || categoryValue == JSONObject.NULL) null else (categoryValue as Number).toLong(),
-                    item.getString("categoryName"), item.getLong("receivedAt"), item.optString("note"))
+                val restoredCategoryId = if (categoryValue == null || categoryValue == JSONObject.NULL) null else (categoryValue as Number).toLong()
+                val restoredAmount = item.getLong("amount")
+                require(restoredAmount > 0) { "В резервной копии найдена некорректная сумма" }
+                require(restoredCategoryId == null || restoredCategoryId in validCategoryIds) { "Запись ссылается на отсутствующую категорию" }
+                restoredIncome += IncomeEntity(item.getLong("id"), restoredAmount,
+                    restoredCategoryId, item.getString("categoryName"), item.getLong("receivedAt"), item.optString("note"))
             }
+            val restoredGoal = root.optLong("monthlyGoal", 0L)
+            require(restoredGoal >= 0L) { "Некорректная цель в резервной копии" }
             scope.launch {
-                dao.clearIncome()
-                dao.clearCategories()
-                if (restoredCategories.isNotEmpty()) dao.restoreCategories(restoredCategories)
-                if (restoredIncome.isNotEmpty()) dao.restoreIncome(restoredIncome)
-                monthlyGoal = root.optLong("monthlyGoal", 0L)
+                dao.replaceAllData(restoredCategories, restoredIncome)
+                monthlyGoal = restoredGoal
                 preferences.edit().putLong("monthly_goal", monthlyGoal).apply()
             }
         }
@@ -202,7 +216,7 @@ fun RikaApp(dao: IncomeDao, appContext: android.content.Context) {
             ) { padding ->
                 when (tab) {
                     Tab.HOME -> HomeScreen(income, categories, selectedMonth, monthlyGoal, { selectedMonth = it }, { editing = null; showAdd = true }, Modifier.padding(padding))
-                    Tab.HISTORY -> HistoryScreen(income, Modifier.padding(padding), onEdit = { editing = it; showAdd = true }, onDelete = { scope.launch { dao.deleteIncome(it) } })
+                    Tab.HISTORY -> HistoryScreen(income, categories, Modifier.padding(padding), onEdit = { editing = it; showAdd = true }, onDelete = { scope.launch { dao.deleteIncome(it) } })
                     Tab.STATS -> StatsScreen(income, Modifier.padding(padding))
                     Tab.SETTINGS -> SettingsScreen(categories, monthlyGoal, Modifier.padding(padding), onAdd = { showCategory = true }, onDelete = { if (categories.size > 1) scope.launch { dao.deleteCategory(it) } }, onSaveGoal = { monthlyGoal = it; preferences.edit().putLong("monthly_goal", it).apply() }, onExport = { exportBackup.launch("rika-income-backup.json") }, onImport = { importBackup.launch(arrayOf("application/json", "text/json", "*/*")) })
                 }
@@ -384,13 +398,25 @@ private fun IncomeDialog(
 }
 
 @Composable
-private fun HistoryScreen(income: List<IncomeEntity>, modifier: Modifier = Modifier, onEdit: (IncomeEntity) -> Unit, onDelete: (IncomeEntity) -> Unit) {
+private fun HistoryScreen(income: List<IncomeEntity>, categories: List<CategoryEntity>, modifier: Modifier = Modifier, onEdit: (IncomeEntity) -> Unit, onDelete: (IncomeEntity) -> Unit) {
     var query by remember { mutableStateOf("") }
     var filter by remember { mutableStateOf("Все") }
+    var pendingDelete by remember { mutableStateOf<IncomeEntity?>(null) }
+    val filters = listOf("Все") + (categories.map { it.name } + income.map { it.categoryName }).distinct().sorted()
     val filtered = income.filter { (query.isBlank() || it.categoryName.contains(query, true) || it.note.contains(query, true)) && (filter == "Все" || it.categoryName == filter) }
     LazyColumn(modifier.fillMaxSize().padding(horizontal = 18.dp), contentPadding = PaddingValues(top = 22.dp, bottom = 90.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         item { PageTitle("История", "ВСЕ ПОСТУПЛЕНИЯ") }
         item { OutlinedTextField(query, { query = it }, modifier = Modifier.fillMaxWidth(), placeholder = { Text("Поиск по категории или комментарию") }, leadingIcon = { Icon(Icons.Default.Search, null, tint = Muted) }, singleLine = true, colors = rikaFieldColors()) }
+        item {
+            Row(horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+                filters.forEach { value ->
+                    FilterChip(selected = filter == value, onClick = { filter = value },
+                        label = { Text(value, maxLines = 1) },
+                        colors = FilterChipDefaults.filterChipColors(selectedContainerColor = Accent, selectedLabelColor = Bg,
+                            containerColor = Secondary, labelColor = Muted))
+                }
+            }
+        }
         items(filtered, key = { it.id }) { item ->
             Panel {
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
@@ -403,13 +429,20 @@ private fun HistoryScreen(income: List<IncomeEntity>, modifier: Modifier = Modif
                         Text("+${money(item.amount)}", color = Accent, fontWeight = FontWeight.Bold)
                         Row {
                             IconButton(onClick = { onEdit(item) }) { Icon(Icons.Default.Edit, null, tint = Muted) }
-                            IconButton(onClick = { onDelete(item) }) { Icon(Icons.Default.DeleteOutline, null, tint = Muted) }
+                            IconButton(onClick = { pendingDelete = item }) { Icon(Icons.Default.DeleteOutline, null, tint = Muted) }
                         }
                     }
                 }
             }
         }
         if (filtered.isEmpty()) item { Text("Записей пока нет.", color = Muted) }
+    }
+    pendingDelete?.let { item ->
+        AlertDialog(onDismissRequest = { pendingDelete = null }, containerColor = Card,
+            title = { Text("Удалить поступление?", color = MainText) },
+            text = { Text("Запись на ${money(item.amount)} будет удалена без возможности отмены.", color = Muted) },
+            confirmButton = { TextButton(onClick = { onDelete(item); pendingDelete = null }) { Text("Удалить", color = Color(0xFFFF7777)) } },
+            dismissButton = { TextButton(onClick = { pendingDelete = null }) { Text("Отмена", color = Muted) } })
     }
 }
 
