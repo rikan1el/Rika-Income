@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.3.1
+- Calendar days are selectable and show the day's income entries and total.
+- History search now matches amounts and dates as well as categories and comments.
+- New income entry opens with the amount field focused.
+
+
 ## 1.2.0
 - Added monthly income goal and progress indicator.
 - Added JSON backup export and restore.
