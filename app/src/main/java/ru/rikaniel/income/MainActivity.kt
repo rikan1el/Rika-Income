@@ -470,7 +470,7 @@ private fun StatsScreen(income: List<IncomeEntity>, modifier: Modifier = Modifie
     var calendarMonth by remember { mutableStateOf(YearMonth.now()) }
     val firstDay = calendarMonth.atDay(1)
     val offset = firstDay.dayOfWeek.value - 1
-    val days = (0 until offset).map<Int, LocalDate?> { null } +
+    val days: List<LocalDate?> = List(offset) { null } +
         (1..calendarMonth.lengthOfMonth()).map { calendarMonth.atDay(it) }
     val fmt = DateTimeFormatter.ofPattern("LLLL yyyy", Locale("ru"))
     LazyColumn(modifier.fillMaxSize().padding(horizontal = 18.dp), contentPadding = PaddingValues(top = 22.dp, bottom = 90.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
