@@ -214,7 +214,12 @@ fun RikaApp(dao: IncomeDao, appContext: android.content.Context) {
                 }
             ) { padding ->
                 when (tab) {
-                    Tab.HOME -> HomeScreen(income, categories, selectedMonth, monthlyGoal, { selectedMonth = it }, { editing = null; showAdd = true }, Modifier.padding(padding))
+                    Tab.HOME -> HomeScreen(income, categories, selectedMonth, monthlyGoal,
+                        onMonth = { selectedMonth = it },
+                        onAdd = { editing = null; showAdd = true },
+                        onEdit = { editing = it; showAdd = true },
+                        onHistory = { tab = Tab.HISTORY },
+                        modifier = Modifier.padding(padding))
                     Tab.HISTORY -> HistoryScreen(income, categories, Modifier.padding(padding), onEdit = { editing = it; showAdd = true }, onDelete = { item ->
                         scope.launch {
                             runCatching { dao.deleteIncome(item) }
@@ -310,7 +315,7 @@ private fun parseBackup(raw: String): BackupData {
     require(root.optString("format") == "rika-income-backup") { "Это не резервная копия Rika Income" }
     require(root.optInt("version", 0) == 1) { "Версия резервной копии не поддерживается" }
     val categoryArray = root.getJSONArray("categories")
-    require(categoryArray.length() <= 100) { "Слишком много категорий в файле" }
+    require(categoryArray.length() in 1..100) { "В резервной копии должна быть хотя бы одна категория" }
     val restoredCategories = mutableListOf<CategoryEntity>()
     for (i in 0 until categoryArray.length()) {
         val category = categoryArray.getJSONObject(i)
@@ -367,7 +372,8 @@ private fun Panel(modifier: Modifier = Modifier, content: @Composable ColumnScop
 @Composable
 private fun HomeScreen(
     income: List<IncomeEntity>, categories: List<CategoryEntity>, month: YearMonth, monthlyGoal: Long,
-    onMonth: (YearMonth) -> Unit, onAdd: () -> Unit, modifier: Modifier = Modifier
+    onMonth: (YearMonth) -> Unit, onAdd: () -> Unit, onEdit: (IncomeEntity) -> Unit,
+    onHistory: () -> Unit, modifier: Modifier = Modifier
 ) {
     val monthItems = income.filter { YearMonth.from(Instant.ofEpochMilli(it.receivedAt).atZone(ZoneId.systemDefault())) == month }
     val total = monthItems.sumOf { it.amount }
@@ -456,6 +462,38 @@ private fun HomeScreen(
                     Row(Modifier.fillMaxWidth().padding(vertical = 5.dp), horizontalArrangement = Arrangement.SpaceBetween) {
                         Text(name, color = Muted, fontSize = 12.sp)
                         Text(money(amount), color = MainText, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                    }
+                }
+            }
+        }
+        item {
+            Panel {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    Text("ПОСЛЕДНИЕ ПОСТУПЛЕНИЯ", color = Muted, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
+                    TextButton(onClick = onHistory) { Text("Вся история →", color = Accent, fontSize = 11.sp) }
+                }
+                val recentItems = income.take(3)
+                if (recentItems.isEmpty()) {
+                    Text("Здесь появятся последние поступления.", color = Muted, fontSize = 12.sp)
+                } else {
+                    recentItems.forEachIndexed { index, item ->
+                        Row(
+                            Modifier.fillMaxWidth().clickable { onEdit(item) }.padding(vertical = 9.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(Modifier.weight(1f)) {
+                                Text(item.categoryName, color = MainText, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                                Text(
+                                    Instant.ofEpochMilli(item.receivedAt).atZone(ZoneId.systemDefault())
+                                        .format(DateTimeFormatter.ofPattern("dd.MM.yyyy")) +
+                                        if (item.note.isNotBlank()) " · " + item.note else "",
+                                    color = Muted, fontSize = 10.sp, maxLines = 1
+                                )
+                            }
+                            Text("+${money(item.amount)}", color = Accent, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                        if (index != recentItems.lastIndex) Divider(color = Border)
                     }
                 }
             }
@@ -554,6 +592,12 @@ private fun HistoryScreen(income: List<IncomeEntity>, categories: List<CategoryE
                         colors = FilterChipDefaults.filterChipColors(selectedContainerColor = Accent, selectedLabelColor = Bg,
                             containerColor = Secondary, labelColor = Muted))
                 }
+            }
+        }
+        item {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                Text("НАЙДЕНО: ${filtered.size}", color = Muted, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
+                Text(money(filtered.sumOf { it.amount }), color = Accent, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
             }
         }
         items(filtered, key = { it.id }) { item ->
@@ -789,7 +833,7 @@ private fun SettingsScreen(categories: List<CategoryEntity>, monthlyGoal: Long, 
             Panel {
                 Text("О ПРИЛОЖЕНИИ", color = Muted, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
                 Text("Rika Income", color = MainText, fontWeight = FontWeight.Bold)
-                Text("Версия 1.3.2 · Локальное хранение · Без аккаунта и облака", color = Muted, fontSize = 11.sp)
+                Text("Версия 1.3.4 · Локальное хранение · Без аккаунта и облака", color = Muted, fontSize = 11.sp)
             }
         }
     }
