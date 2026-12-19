@@ -1074,7 +1074,9 @@ private fun OrdersScreen(
                         }
                     }
                     Row {
-                        IconButton(onClick = { onEdit(order) }) { Icon(Icons.Default.Edit, null, tint = Muted) }
+                        if (order.status != "Оплачен") {
+                            IconButton(onClick = { onEdit(order) }) { Icon(Icons.Default.Edit, null, tint = Muted) }
+                        }
                         IconButton(onClick = { pendingDelete = order }) { Icon(Icons.Default.DeleteOutline, null, tint = Muted) }
                     }
                 }
