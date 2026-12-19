@@ -958,7 +958,7 @@ private fun SettingsScreen(categories: List<CategoryEntity>, monthlyGoal: Long, 
             Panel {
                 Text("О ПРИЛОЖЕНИИ", color = Muted, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
                 Text("Rika Income", color = MainText, fontWeight = FontWeight.Bold)
-                Text("Версия 1.3.4 · Локальное хранение · Без аккаунта и облака", color = Muted, fontSize = 11.sp)
+                Text("Версия 1.4.0 · Локальное хранение · Без аккаунта и облака", color = Muted, fontSize = 11.sp)
             }
         }
     }
