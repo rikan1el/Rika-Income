@@ -53,6 +53,19 @@ private val Border = Color(0xFF30342B)
 @Entity(tableName = "categories")
 data class CategoryEntity(@PrimaryKey(autoGenerate = true) val id: Long = 0, val name: String)
 
+@Entity(tableName = "orders", indices = [Index("status"), Index("createdAt")])
+data class OrderEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val title: String,
+    val customer: String = "",
+    val amount: Long,
+    val deadline: Long? = null,
+    val status: String = "Новый",
+    val note: String = "",
+    val createdAt: Long = System.currentTimeMillis(),
+    val incomeId: Long? = null
+)
+
 @Entity(
     tableName = "income",
     foreignKeys = [ForeignKey(entity = CategoryEntity::class, parentColumns = ["id"], childColumns = ["categoryId"], onDelete = ForeignKey.SET_NULL)],
@@ -73,32 +86,79 @@ interface IncomeDao {
     fun allIncome(): Flow<List<IncomeEntity>>
     @Query("SELECT * FROM categories ORDER BY name COLLATE NOCASE")
     fun categories(): Flow<List<CategoryEntity>>
-    @Insert suspend fun addIncome(item: IncomeEntity)
+    @Query("SELECT * FROM orders ORDER BY createdAt DESC, id DESC")
+    fun allOrders(): Flow<List<OrderEntity>>
+    @Insert suspend fun addIncome(item: IncomeEntity): Long
+    @Insert suspend fun addOrder(item: OrderEntity): Long
+    @Update suspend fun updateOrder(item: OrderEntity)
+    @Delete suspend fun deleteOrder(item: OrderEntity)
+    @Query("SELECT COUNT(*) FROM categories") suspend fun categoryCount(): Int
+    @Query("UPDATE income SET categoryId = (SELECT MIN(c2.id) FROM categories c2 WHERE LOWER(TRIM(c2.name)) = (SELECT LOWER(TRIM(c3.name)) FROM categories c3 WHERE c3.id = income.categoryId)) WHERE categoryId IN (SELECT id FROM categories WHERE id NOT IN (SELECT MIN(id) FROM categories GROUP BY LOWER(TRIM(name))))")
+    suspend fun remapDuplicateCategoryReferences()
+    @Query("DELETE FROM categories WHERE id NOT IN (SELECT MIN(id) FROM categories GROUP BY LOWER(TRIM(name)))")
+    suspend fun removeDuplicateCategories()
+    @Transaction
+    suspend fun initializeCategories() {
+        remapDuplicateCategoryReferences()
+        removeDuplicateCategories()
+        if (categoryCount() == 0) {
+            listOf("Лабораторная", "Курсовая", "Практическая", "Контрольная", "Другое")
+                .forEach { addCategory(CategoryEntity(name = it)) }
+        }
+    }
+    @Transaction
+    suspend fun markOrderPaid(order: OrderEntity) {
+        if (order.incomeId == null) {
+            val incomeId = addIncome(IncomeEntity(
+                amount = order.amount, categoryId = null, categoryName = "Заказ",
+                receivedAt = System.currentTimeMillis(),
+                note = (order.title + if (order.customer.isNotBlank()) " · " + order.customer else "")
+                    .take(2000)
+            ))
+            updateOrder(order.copy(status = "Оплачен", incomeId = incomeId))
+        } else {
+            updateOrder(order.copy(status = "Оплачен"))
+        }
+    }
     @Update suspend fun updateIncome(item: IncomeEntity)
     @Delete suspend fun deleteIncome(item: IncomeEntity)
     @Insert suspend fun addCategory(item: CategoryEntity)
     @Delete suspend fun deleteCategory(item: CategoryEntity)
     @Query("DELETE FROM income") suspend fun clearIncome()
     @Query("DELETE FROM categories") suspend fun clearCategories()
+    @Query("DELETE FROM orders") suspend fun clearOrders()
+    @Insert(onConflict = OnConflictStrategy.REPLACE) suspend fun restoreOrders(items: List<OrderEntity>)
     @Insert(onConflict = OnConflictStrategy.REPLACE) suspend fun restoreIncome(items: List<IncomeEntity>)
     @Insert(onConflict = OnConflictStrategy.REPLACE) suspend fun restoreCategories(items: List<CategoryEntity>)
 
     @Transaction
-    suspend fun replaceAllData(newCategories: List<CategoryEntity>, newIncome: List<IncomeEntity>) {
+    suspend fun replaceAllData(newCategories: List<CategoryEntity>, newIncome: List<IncomeEntity>, newOrders: List<OrderEntity>) {
+        clearOrders()
         clearIncome()
         clearCategories()
         if (newCategories.isNotEmpty()) restoreCategories(newCategories)
         if (newIncome.isNotEmpty()) restoreIncome(newIncome)
+        if (newOrders.isNotEmpty()) restoreOrders(newOrders)
     }
 }
 
-@Database(entities = [IncomeEntity::class, CategoryEntity::class], version = 1, exportSchema = false)
+@Database(entities = [IncomeEntity::class, CategoryEntity::class, OrderEntity::class], version = 2, exportSchema = false)
 abstract class RikaDb : RoomDatabase() {
     abstract fun dao(): IncomeDao
     companion object {
+        private val MIGRATION_1_2 = object : Migration(1, 2) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("CREATE TABLE IF NOT EXISTS orders (id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, title TEXT NOT NULL, customer TEXT NOT NULL, amount INTEGER NOT NULL, deadline INTEGER, status TEXT NOT NULL, note TEXT NOT NULL, createdAt INTEGER NOT NULL, incomeId INTEGER)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_orders_status ON orders(status)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_orders_createdAt ON orders(createdAt)")
+                db.execSQL("UPDATE income SET categoryId = (SELECT MIN(c2.id) FROM categories c2 WHERE LOWER(TRIM(c2.name)) = (SELECT LOWER(TRIM(c3.name)) FROM categories c3 WHERE c3.id = income.categoryId)) WHERE categoryId IN (SELECT id FROM categories WHERE id NOT IN (SELECT MIN(id) FROM categories GROUP BY LOWER(TRIM(name))))")
+                db.execSQL("DELETE FROM categories WHERE id NOT IN (SELECT MIN(id) FROM categories GROUP BY LOWER(TRIM(name)))")
+            }
+        }
         @Volatile private var INSTANCE: RikaDb? = null
         fun get(context: android.content.Context): RikaDb = INSTANCE ?: synchronized(this) {
-            INSTANCE ?: Room.databaseBuilder(context.applicationContext, RikaDb::class.java, "rika_income.db").build().also { INSTANCE = it }
+            INSTANCE ?: Room.databaseBuilder(context.applicationContext, RikaDb::class.java, "rika_income.db")
+                .addMigrations(MIGRATION_1_2).build().also { INSTANCE = it }
         }
     }
 }
@@ -111,17 +171,20 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-private enum class Tab { HOME, HISTORY, STATS, SETTINGS }
+private enum class Tab { HOME, HISTORY, ORDERS, STATS, SETTINGS }
 
 @Composable
 fun RikaApp(dao: IncomeDao, appContext: android.content.Context) {
     val scope = rememberCoroutineScope()
     val income by dao.allIncome().collectAsState(initial = emptyList())
     val categories by dao.categories().collectAsState(initial = emptyList())
+    val orders by dao.allOrders().collectAsState(initial = emptyList())
     var tab by remember { mutableStateOf(Tab.HOME) }
     var editing by remember { mutableStateOf<IncomeEntity?>(null) }
     var showAdd by remember { mutableStateOf(false) }
     var showCategory by remember { mutableStateOf(false) }
+    var editingOrder by remember { mutableStateOf<OrderEntity?>(null) }
+    var showOrderDialog by remember { mutableStateOf(false) }
     var selectedMonth by remember { mutableStateOf(YearMonth.now()) }
     val preferences = remember { appContext.getSharedPreferences("rika_income_prefs", android.content.Context.MODE_PRIVATE) }
     var monthlyGoal by remember { mutableLongStateOf(preferences.getLong("monthly_goal", 0L)) }
@@ -142,7 +205,7 @@ fun RikaApp(dao: IncomeDao, appContext: android.content.Context) {
             runCatching {
                 val root = JSONObject()
                 root.put("format", "rika-income-backup")
-                root.put("version", 1)
+                root.put("version", 2)
                 root.put("monthlyGoal", monthlyGoal)
                 val categoryArray = JSONArray()
                 categories.forEach { c -> categoryArray.put(JSONObject().put("id", c.id).put("name", c.name)) }
@@ -152,8 +215,17 @@ fun RikaApp(dao: IncomeDao, appContext: android.content.Context) {
                         .put("categoryId", item.categoryId ?: JSONObject.NULL).put("categoryName", item.categoryName)
                         .put("receivedAt", item.receivedAt).put("note", item.note))
                 }
+                val orderArray = JSONArray()
+                orders.forEach { order ->
+                    orderArray.put(JSONObject().put("id", order.id).put("title", order.title)
+                        .put("customer", order.customer).put("amount", order.amount)
+                        .put("deadline", order.deadline ?: JSONObject.NULL).put("status", order.status)
+                        .put("note", order.note).put("createdAt", order.createdAt)
+                        .put("incomeId", order.incomeId ?: JSONObject.NULL))
+                }
                 root.put("categories", categoryArray)
                 root.put("income", incomeArray)
+                root.put("orders", orderArray)
                 val output = appContext.contentResolver.openOutputStream(uri) ?: error("Не удалось открыть файл для записи")
                 output.bufferedWriter().use { it.write(root.toString(2)) }
             }.onSuccess {
@@ -174,12 +246,7 @@ fun RikaApp(dao: IncomeDao, appContext: android.content.Context) {
                 .onFailure { snackbarMessage = "Импорт не выполнен: " + (it.message ?: "неверный файл") }
         }
     }
-    LaunchedEffect(Unit) {
-        if (categories.isEmpty()) {
-            listOf("Лабораторная", "Курсовая", "Практическая", "Контрольная", "Другое")
-                .forEach { dao.addCategory(CategoryEntity(name = it)) }
-        }
-    }
+    LaunchedEffect(Unit) { runCatching { dao.initializeCategories() } }
 
     MaterialTheme(colorScheme = darkColorScheme(
         background = Bg, surface = Card, primary = Accent, onPrimary = Bg,
@@ -201,6 +268,7 @@ fun RikaApp(dao: IncomeDao, appContext: android.content.Context) {
                         val items = listOf(
                             Triple(Tab.HOME, Icons.Default.Home, "Главная"),
                             Triple(Tab.HISTORY, Icons.Default.ReceiptLong, "История"),
+                            Triple(Tab.ORDERS, Icons.Default.WorkOutline, "Заказы"),
                             Triple(Tab.STATS, Icons.Default.BarChart, "Статистика"),
                             Triple(Tab.SETTINGS, Icons.Default.Settings, "Настройки")
                         )
@@ -226,6 +294,22 @@ fun RikaApp(dao: IncomeDao, appContext: android.content.Context) {
                                 .onFailure { snackbarMessage = "Не удалось удалить поступление: " + (it.message ?: "ошибка базы данных") }
                         }
                     })
+                    Tab.ORDERS -> OrdersScreen(
+                        orders = orders,
+                        onAdd = { editingOrder = null; showOrderDialog = true },
+                        onEdit = { editingOrder = it; showOrderDialog = true },
+                        onStatus = { order, status ->
+                            scope.launch {
+                                runCatching {
+                                    if (status == "Оплачен") dao.markOrderPaid(order)
+                                    else dao.updateOrder(order.copy(status = status))
+                                }.onFailure { snackbarMessage = "Не удалось обновить заказ: " + (it.message ?: "ошибка базы данных") }
+                            }
+                        },
+                        onDelete = { order -> scope.launch { runCatching { dao.deleteOrder(order) }
+                            .onFailure { snackbarMessage = "Не удалось удалить заказ" } } },
+                        modifier = Modifier.padding(padding)
+                    )
                     Tab.STATS -> StatsScreen(income, Modifier.padding(padding))
                     Tab.SETTINGS -> SettingsScreen(categories, monthlyGoal, Modifier.padding(padding), onAdd = { showCategory = true }, onDelete = { category ->
                         if (categories.size > 1) scope.launch {
@@ -250,6 +334,18 @@ fun RikaApp(dao: IncomeDao, appContext: android.content.Context) {
                 }.onFailure {
                     snackbarMessage = "Не удалось сохранить поступление: " + (it.message ?: "ошибка базы данных")
                 }
+            }
+        })
+    }
+    if (showOrderDialog) {
+        OrderDialog(existing = editingOrder, onDismiss = { showOrderDialog = false }, onSave = { order ->
+            scope.launch {
+                runCatching {
+                    if (order.id == 0L) dao.addOrder(order) else dao.updateOrder(order)
+                }.onSuccess {
+                    showOrderDialog = false
+                    snackbarMessage = if (order.id == 0L) "Заказ добавлен" else "Заказ обновлён"
+                }.onFailure { snackbarMessage = "Не удалось сохранить заказ: " + (it.message ?: "ошибка базы данных") }
             }
         })
     }
@@ -282,14 +378,14 @@ fun RikaApp(dao: IncomeDao, appContext: android.content.Context) {
     pendingImport?.let { backup ->
         AlertDialog(onDismissRequest = { pendingImport = null }, containerColor = Card,
             title = { Text("Восстановить резервную копию?", color = MainText) },
-            text = { Text("Файл содержит " + backup.income.size + " поступлений и " + backup.categories.size +
-                " категорий. Текущие записи будут заменены. Это действие нельзя отменить.", color = Muted) },
+            text = { Text("Файл содержит " + backup.income.size + " поступлений, " + backup.orders.size + " заказов и " + backup.categories.size +
+                " категорий. Текущие данные будут заменены. Это действие нельзя отменить.", color = Muted) },
             confirmButton = {
                 TextButton(onClick = {
                     pendingImport = null
                     scope.launch {
                         runCatching {
-                            dao.replaceAllData(backup.categories, backup.income)
+                            dao.replaceAllData(backup.categories, backup.income, backup.orders)
                             preferences.edit().putLong("monthly_goal", backup.monthlyGoal).apply()
                             monthlyGoal = backup.monthlyGoal
                         }.onSuccess {
@@ -307,13 +403,15 @@ fun RikaApp(dao: IncomeDao, appContext: android.content.Context) {
 private data class BackupData(
     val categories: List<CategoryEntity>,
     val income: List<IncomeEntity>,
+    val orders: List<OrderEntity>,
     val monthlyGoal: Long
 )
 
 private fun parseBackup(raw: String): BackupData {
     val root = JSONObject(raw)
     require(root.optString("format") == "rika-income-backup") { "Это не резервная копия Rika Income" }
-    require(root.optInt("version", 0) == 1) { "Версия резервной копии не поддерживается" }
+    val backupVersion = root.optInt("version", 0)
+    require(backupVersion in 1..2) { "Версия резервной копии не поддерживается" }
     val categoryArray = root.getJSONArray("categories")
     require(categoryArray.length() in 1..100) { "В резервной копии должна быть хотя бы одна категория" }
     val restoredCategories = mutableListOf<CategoryEntity>()
@@ -351,9 +449,35 @@ private fun parseBackup(raw: String): BackupData {
         restoredIncome += IncomeEntity(id, amount, categoryId, categoryName, receivedAt, note)
     }
     require(restoredIncome.map { it.id }.distinct().size == restoredIncome.size) { "В копии есть повторяющиеся записи" }
+    val restoredOrders = mutableListOf<OrderEntity>()
+    val orderArray = root.optJSONArray("orders") ?: JSONArray()
+    require(orderArray.length() <= 100000) { "Слишком много заказов в резервной копии" }
+    val validStatuses = setOf("Новый", "В работе", "Готов", "Отправлен", "Оплачен", "Отменён")
+    for (i in 0 until orderArray.length()) {
+        val item = orderArray.getJSONObject(i)
+        val id = item.getLong("id")
+        val title = item.getString("title").trim()
+        val customer = item.optString("customer").trim()
+        val amount = item.getLong("amount")
+        val deadlineValue = item.opt("deadline")
+        val deadline = if (deadlineValue == null || deadlineValue == JSONObject.NULL) null
+            else (deadlineValue as? Number)?.toLong() ?: error("Некорректный срок заказа")
+        val status = item.getString("status")
+        val note = item.optString("note")
+        val createdAt = item.getLong("createdAt")
+        val incomeValue = item.opt("incomeId")
+        val incomeId = if (incomeValue == null || incomeValue == JSONObject.NULL) null
+            else (incomeValue as? Number)?.toLong() ?: error("Некорректная связь дохода с заказом")
+        require(id > 0L && title.isNotEmpty() && title.length <= 120) { "Некорректное название заказа" }
+        require(customer.length <= 120 && amount > 0L && createdAt > 0L) { "Некорректные данные заказа" }
+        require(status in validStatuses && note.length <= 2000) { "Некорректный статус или комментарий заказа" }
+        require(incomeId == null || incomeId in restoredIncome.map { it.id }.toSet()) { "Заказ ссылается на отсутствующее поступление" }
+        restoredOrders += OrderEntity(id, title, customer, amount, deadline, status, note, createdAt, incomeId)
+    }
+    require(restoredOrders.map { it.id }.distinct().size == restoredOrders.size) { "В копии есть повторяющиеся заказы" }
     val goal = root.optLong("monthlyGoal", 0L)
     require(goal >= 0L) { "Некорректная цель в резервной копии" }
-    return BackupData(restoredCategories, restoredIncome, goal)
+    return BackupData(restoredCategories, restoredIncome, restoredOrders, goal)
 }
 
 @Composable
@@ -862,3 +986,154 @@ private fun rikaFieldColors() = OutlinedTextFieldDefaults.colors(
 
 private fun money(value: Long): String = "%,d ₽".format(Locale("ru", "RU"), value).replace(',', ' ')
 private fun compact(value: Long): String = if (value >= 1000) "${value / 1000}к" else value.toString()
+
+
+private val orderStatuses = listOf("Новый", "В работе", "Готов", "Отправлен", "Оплачен", "Отменён")
+
+@Composable
+private fun OrdersScreen(
+    orders: List<OrderEntity>,
+    onAdd: () -> Unit,
+    onEdit: (OrderEntity) -> Unit,
+    onStatus: (OrderEntity, String) -> Unit,
+    onDelete: (OrderEntity) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    var filter by remember { mutableStateOf("Все") }
+    var pendingDelete by remember { mutableStateOf<OrderEntity?>(null) }
+    val filters = listOf("Все") + orderStatuses
+    val visible = orders.filter { filter == "Все" || it.status == filter }
+    val active = orders.filter { it.status !in listOf("Оплачен", "Отменён") }
+    LazyColumn(modifier.fillMaxSize().padding(horizontal = 18.dp),
+        contentPadding = PaddingValues(top = 22.dp, bottom = 90.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        item { PageTitle("Заказы", "РАБОТЫ И ОЖИДАЕМАЯ ОПЛАТА") }
+        item {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Panel(Modifier.weight(1f)) {
+                    Text("АКТИВНЫЕ", color = Muted, fontSize = 9.sp, fontFamily = FontFamily.Monospace)
+                    Text(active.size.toString(), color = Accent, fontSize = 23.sp, fontWeight = FontWeight.Bold)
+                }
+                Panel(Modifier.weight(1f)) {
+                    Text("ОЖИДАЕТСЯ", color = Muted, fontSize = 9.sp, fontFamily = FontFamily.Monospace)
+                    Text(money(active.sumOf { it.amount }), color = MainText, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                }
+            }
+        }
+        item {
+            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                filters.forEach { value ->
+                    FilterChip(selected = filter == value, onClick = { filter = value },
+                        label = { Text(value, fontSize = 11.sp) })
+                }
+            }
+        }
+        item {
+            Button(onClick = onAdd, modifier = Modifier.fillMaxWidth(),
+                colors = ButtonDefaults.buttonColors(containerColor = Accent, contentColor = Bg)) {
+                Icon(Icons.Default.Add, null); Spacer(Modifier.width(6.dp)); Text("Новый заказ")
+            }
+        }
+        if (visible.isEmpty()) item {
+            Text(if (orders.isEmpty()) "Заказов пока нет. Добавь первый, чтобы отслеживать работу и оплату."
+                else "Заказов с таким статусом нет.", color = Muted, fontSize = 12.sp)
+        }
+        items(visible, key = { it.id }) { order ->
+            Panel {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.Top) {
+                    Column(Modifier.weight(1f)) {
+                        Text(order.title, color = MainText, fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
+                        if (order.customer.isNotBlank()) Text(order.customer, color = Muted, fontSize = 11.sp)
+                    }
+                    Text(money(order.amount), color = Accent, fontWeight = FontWeight.Bold)
+                }
+                if (order.deadline != null) {
+                    Text("Срок: " + Instant.ofEpochMilli(order.deadline).atZone(ZoneId.systemDefault())
+                        .format(DateTimeFormatter.ofPattern("dd.MM.yyyy")), color = Muted, fontSize = 11.sp)
+                }
+                if (order.note.isNotBlank()) Text(order.note, color = Muted, fontSize = 11.sp)
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    var expanded by remember(order.id) { mutableStateOf(false) }
+                    Box {
+                        TextButton(onClick = { expanded = true }, enabled = order.status != "Оплачен") {
+                            Text(order.status + if (order.status == "Оплачен") "" else " ▾",
+                                color = when (order.status) {
+                                    "Оплачен" -> Accent
+                                    "Отменён" -> Color(0xFFFF8888)
+                                    else -> MainText
+                                })
+                        }
+                        DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+                            orderStatuses.filter { it != order.status }.forEach { status ->
+                                DropdownMenuItem(text = { Text(status) }, onClick = {
+                                    expanded = false
+                                    onStatus(order, status)
+                                })
+                            }
+                        }
+                    }
+                    Row {
+                        IconButton(onClick = { onEdit(order) }) { Icon(Icons.Default.Edit, null, tint = Muted) }
+                        IconButton(onClick = { pendingDelete = order }) { Icon(Icons.Default.DeleteOutline, null, tint = Muted) }
+                    }
+                }
+            }
+        }
+    }
+    pendingDelete?.let { order ->
+        AlertDialog(onDismissRequest = { pendingDelete = null }, containerColor = Card,
+            title = { Text("Удалить заказ?", color = MainText) },
+            text = { Text("Заказ «${order.title}» будет удалён. Уже записанное поступление останется в доходах.", color = Muted) },
+            confirmButton = { TextButton(onClick = { onDelete(order); pendingDelete = null }) { Text("Удалить", color = Color(0xFFFF7777)) } },
+            dismissButton = { TextButton(onClick = { pendingDelete = null }) { Text("Отмена", color = Muted) } })
+    }
+}
+
+@Composable
+private fun OrderDialog(existing: OrderEntity?, onDismiss: () -> Unit, onSave: (OrderEntity) -> Unit) {
+    var title by remember(existing) { mutableStateOf(existing?.title ?: "") }
+    var customer by remember(existing) { mutableStateOf(existing?.customer ?: "") }
+    var amount by remember(existing) { mutableStateOf(existing?.amount?.toString() ?: "") }
+    var deadline by remember(existing) { mutableStateOf(existing?.deadline) }
+    var note by remember(existing) { mutableStateOf(existing?.note ?: "") }
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val parsed = amount.toLongOrNull()
+    val valid = title.trim().isNotEmpty() && title.length <= 120 && parsed != null && parsed > 0L
+    AlertDialog(onDismissRequest = onDismiss, containerColor = Card,
+        title = { Text(if (existing == null) "Новый заказ" else "Изменить заказ", color = MainText) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(9.dp)) {
+                OutlinedTextField(title, { title = it.take(120) }, label = { Text("Что нужно сделать") },
+                    singleLine = true, colors = rikaFieldColors())
+                OutlinedTextField(customer, { customer = it.take(120) }, label = { Text("Заказчик (необязательно)") },
+                    singleLine = true, colors = rikaFieldColors())
+                OutlinedTextField(amount, { amount = it.filter(Char::isDigit).take(18) },
+                    label = { Text("Стоимость, ₽") }, singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), colors = rikaFieldColors())
+                OutlinedButton(onClick = {
+                    val current = deadline?.let { Instant.ofEpochMilli(it).atZone(ZoneId.systemDefault()).toLocalDate() } ?: LocalDate.now()
+                    DatePickerDialog(context, { _, y, m, d ->
+                        deadline = LocalDate.of(y, m + 1, d).atStartOfDay(ZoneId.systemDefault()).toInstant().toEpochMilli()
+                    }, current.year, current.monthValue - 1, current.dayOfMonth).show()
+                }) {
+                    Icon(Icons.Default.CalendarMonth, null, tint = Accent); Spacer(Modifier.width(7.dp))
+                    Text(deadline?.let { Instant.ofEpochMilli(it).atZone(ZoneId.systemDefault()).format(DateTimeFormatter.ofPattern("dd.MM.yyyy")) } ?: "Указать срок", color = Accent)
+                }
+                OutlinedTextField(note, { note = it.take(2000) }, label = { Text("Комментарий (необязательно)") },
+                    colors = rikaFieldColors())
+                if (!valid) Text("Укажи название работы и сумму больше нуля.", color = Color(0xFFFF8888), fontSize = 11.sp)
+            }
+        },
+        confirmButton = {
+            TextButton(enabled = valid, onClick = {
+                onSave(OrderEntity(
+                    id = existing?.id ?: 0L, title = title.trim(), customer = customer.trim(),
+                    amount = parsed!!, deadline = deadline, status = existing?.status ?: "Новый",
+                    note = note.trim(), createdAt = existing?.createdAt ?: System.currentTimeMillis(),
+                    incomeId = existing?.incomeId
+                ))
+            }) { Text("Сохранить", color = Accent) }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Отмена", color = Muted) } }
+    )
+}
